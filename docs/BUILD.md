@@ -33,9 +33,12 @@ OpenWrt image for the EN7523 AX3000 router from this repository.
 ```bash
 git clone https://git.openwrt.org/openwrt/openwrt.git
 cd openwrt
+git checkout 28ba2708
 ```
 
-This project is built against the OpenWrt SNAPSHOT branch (kernel 6.18.x).
+This project is built against the OpenWrt SNAPSHOT branch (kernel 6.18.x). The
+patches apply to commit `28ba2708` (2026-09-04, Linux 6.18.44); later snapshots
+already contain some of them.
 
 ## Step 2: Install Feeds
 
@@ -55,15 +58,14 @@ root of this repository.
 
 ### 3a. Kernel Patches
 
-Copy all patches to the airoha target's patch directory:
+Copy the kernel patches (not `001` and `002`, see 3b) to the airoha target's patch directory:
 
 ```bash
-cp $REPO/patches/kernel/*.patch target/linux/airoha/patches-6.18/
+cp $REPO/patches/kernel/9*.patch $REPO/patches/kernel/2*.patch \
+   target/linux/airoha/patches-6.18/
 ```
 
 This includes:
-- `001-fix-mt76-led-cflags.patch` — mt76 LED cflags fix (also copy to mt76)
-- `002-fix-led-blink-threshold.patch` — mt76 tpt blink threshold fix (also copy to mt76)
 - `203-*.patch` — pinctrl fixes (GPIO direction, SCU IOMUX reset, pin mux)
 - `900-*.patch`, `901-*.patch` — BMT (bad block management table) support
 - `913-*.patch` — PCIe host bridge reset on init
@@ -71,7 +73,7 @@ This includes:
 - `916-*.patch` — HW GRO TCP support
 - `920-*.patch` — Ethernet driver fixes (GDM, MTU, port config)
 - `924-*.patch` — NPU coherent mailbox DMA
-- `930-*.patch` — EN7523 Ethernet/DSA/PCS patch set (11 patches)
+- `930-*.patch` — EN7523 Ethernet/DSA/PCS patch set (10 patches)
 - `950-*.patch` — Econet NPU driver
 - `960-*.patch` — PCI quirk for root port BAR 0
 
