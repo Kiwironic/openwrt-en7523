@@ -1,0 +1,2201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:05:38 +0700
+Subject: [PATCH] PROTOTYPE net: airoha: GPON MAC for the EN7523
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+PLOAM after G.984.3, emergency stop that survives a restart, listen only by
+default: without gpon_listen_only=0 nothing is ever sent.
+
+Patches 930-57, 930-58 and the MAC part of the 950 and 970 series of
+https://github.com/gianguyen14/econet-42x6-openwrt, branch
+research/vgp42x6v1-gpon-preview.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/Kconfig           |  17 +
+ drivers/net/ethernet/airoha/Makefile          |   4 +
+ .../net/ethernet/airoha/airoha_gpon_omci.c    |  66 ++
+ .../net/ethernet/airoha/airoha_gpon_omci.h    |  13 +
+ drivers/net/ethernet/airoha/airoha_ploam.c    | 166 ++-
+ drivers/net/ethernet/airoha/airoha_ploam.h    |   8 +
+ drivers/net/ethernet/airoha/airoha_xpon.c     | 963 +++++++++++++++---
+ drivers/net/ethernet/airoha/airoha_xpon.h     |  75 ++
+ 8 files changed, 1148 insertions(+), 164 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/Kconfig b/drivers/net/ethernet/airoha/Kconfig
+index 7899065..d105460 100644
+--- a/drivers/net/ethernet/airoha/Kconfig
++++ b/drivers/net/ethernet/airoha/Kconfig
+@@ -32,4 +32,21 @@ config NET_AIROHA_FLOW_STATS
+ 	help
+ 	  Enable Airoha flowtable statistic counters.
+ 
++config AIROHA_XPON_V1
++	tristate "Airoha/EcoNet xPON MAC driver"
++	depends on ARCH_AIROHA || ECONET || COMPILE_TEST
++	depends on NET_AIROHA
++	depends on OF
++	depends on SFP || SFP=n
++	depends on OPTICAL_FRONTEND || OPTICAL_FRONTEND=n
++	depends on MFD_SYSCON
++	select PHY_AIROHA_XPON
++	select XPON
++	select XPON_OMCI
++	select XPON_OAM
++	help
++	  Driver for the shared xPON MAC complex of Airoha/EcoNet SoCs.
++	  GPON and EPON are one platform driver; the mode is selected by the
++	  airoha,pon-mode device-tree property.
++
+ endif #NET_VENDOR_AIROHA
+diff --git a/drivers/net/ethernet/airoha/Makefile b/drivers/net/ethernet/airoha/Makefile
+index 9446805..3be37f8 100644
+--- a/drivers/net/ethernet/airoha/Makefile
++++ b/drivers/net/ethernet/airoha/Makefile
+@@ -7,3 +7,7 @@ obj-$(CONFIG_NET_AIROHA) += airoha-eth.o
+ airoha-eth-y := airoha_eth.o airoha_ppe.o
+ airoha-eth-$(CONFIG_DEBUG_FS) += airoha_ppe_debugfs.o
+ obj-$(CONFIG_NET_AIROHA_NPU) += airoha_npu.o
++
++# Airoha/EcoNet shared GPON + EPON MAC complex.
++obj-$(CONFIG_AIROHA_XPON_V1) += airoha-xpon.o
++airoha-xpon-y := airoha_xpon.o airoha_ploam.o airoha_gpon_omci.o
+diff --git a/drivers/net/ethernet/airoha/airoha_gpon_omci.c b/drivers/net/ethernet/airoha/airoha_gpon_omci.c
+index d47ca37..e0a75b8 100644
+--- a/drivers/net/ethernet/airoha/airoha_gpon_omci.c
++++ b/drivers/net/ethernet/airoha/airoha_gpon_omci.c
+@@ -111,6 +111,25 @@ static int airoha_gpon_omci_get_telemetry(struct omci_device *odev,
+ 	return airoha_gpon_omci_hw_get_telemetry(omci->hw_priv, telemetry);
+ }
+ 
++static int
++airoha_gpon_omci_get_link_counters(struct omci_device *odev,
++				   struct omci_link_counters *counters)
++{
++	struct airoha_gpon_omci *omci = omci_device_priv(odev);
++
++	return airoha_gpon_omci_hw_get_link_counters(omci->hw_priv, counters);
++}
++
++static int
++airoha_gpon_omci_get_gem_counters(struct omci_device *odev, u16 gem_port_id,
++				  struct omci_gem_counters *counters)
++{
++	struct airoha_gpon_omci *omci = omci_device_priv(odev);
++
++	return airoha_gpon_omci_hw_get_gem_counters(omci->hw_priv, gem_port_id,
++						    counters);
++}
++
+ static int
+ airoha_gpon_omci_set_olt_profile(struct omci_device *odev,
+ 				 const struct omci_olt_profile_state *state)
+@@ -137,6 +156,23 @@ airoha_gpon_omci_config_changed(struct omci_device *odev, u16 key,
+ 	airoha_gpon_omci_hw_config_changed(omci->hw_priv, key, identity);
+ }
+ 
++static void airoha_gpon_omci_set_filter(struct omci_device *odev, bool all)
++{
++	struct airoha_gpon_omci *omci = omci_device_priv(odev);
++
++	airoha_eth_xpon_set_filter(omci->gdm_dev, all);
++}
++
++static int airoha_gpon_omci_set_tcont_schedule(struct omci_device *odev,
++					       u16 entity_id, u16 alloc_id,
++					       const u8 *weights)
++{
++	struct airoha_gpon_omci *omci = omci_device_priv(odev);
++
++	return airoha_gpon_omci_hw_set_tcont_schedule(omci->hw_priv, alloc_id,
++						      weights);
++}
++
+ static const struct omci_device_ops airoha_gpon_omci_ops = {
+ 	.start = airoha_gpon_omci_start_transport,
+ 	.stop = airoha_gpon_omci_stop_transport,
+@@ -148,9 +184,13 @@ static const struct omci_device_ops airoha_gpon_omci_ops = {
+ 	.replace_service = airoha_gpon_omci_replace_service,
+ 	.delete_service = airoha_gpon_omci_delete_service,
+ 	.get_telemetry = airoha_gpon_omci_get_telemetry,
++	.get_link_counters = airoha_gpon_omci_get_link_counters,
++	.get_gem_counters = airoha_gpon_omci_get_gem_counters,
+ 	.set_olt_profile = airoha_gpon_omci_set_olt_profile,
+ 	.set_operational = airoha_gpon_omci_set_operational,
+ 	.config_changed = airoha_gpon_omci_config_changed,
++	.set_filter = airoha_gpon_omci_set_filter,
++	.set_tcont_schedule = airoha_gpon_omci_set_tcont_schedule,
+ };
+ 
+ int airoha_gpon_omci_register(struct airoha_gpon_omci *omci,
+@@ -230,6 +270,32 @@ int airoha_gpon_omci_send_dying_gasp(struct airoha_gpon_omci *omci)
+ 	return omci_device_send_dying_gasp(omci->odev);
+ }
+ 
++void airoha_gpon_omci_get_datapath_stats(struct airoha_gpon_omci *omci,
++					 struct omci_datapath_stats *stats)
++{
++	if (!IS_ERR_OR_NULL(omci->odev))
++		omci_device_get_datapath_stats(omci->odev, stats);
++}
++
++int airoha_gpon_omci_classify(void *data, struct sk_buff *skb)
++{
++	struct airoha_gpon_omci *omci = data;
++	struct omci_device *odev = READ_ONCE(omci->odev);
++
++	/* The handler is there before the OMCI device and after it. */
++	return IS_ERR_OR_NULL(odev) ? 0 : omci_device_classify(odev, skb);
++}
++
++bool airoha_gpon_omci_forward(void *data, struct sk_buff *skb, u16 gem_port_id,
++			      bool upstream)
++{
++	struct airoha_gpon_omci *omci = data;
++	struct omci_device *odev = READ_ONCE(omci->odev);
++
++	return IS_ERR_OR_NULL(odev) ||
++	       omci_device_forward(odev, skb, gem_port_id, upstream);
++}
++
+ bool airoha_gpon_omci_receive(void *data, struct sk_buff *skb, u8 channel,
+ 			      u16 gem_port_id, u32 flags)
+ {
+diff --git a/drivers/net/ethernet/airoha/airoha_gpon_omci.h b/drivers/net/ethernet/airoha/airoha_gpon_omci.h
+index a1c76db..9ff10b1 100644
+--- a/drivers/net/ethernet/airoha/airoha_gpon_omci.h
++++ b/drivers/net/ethernet/airoha/airoha_gpon_omci.h
+@@ -10,6 +10,8 @@ struct omci_device;
+ struct omci_identity;
+ struct omci_ani_topology;
+ struct omci_telemetry;
++struct omci_link_counters;
++struct omci_gem_counters;
+ struct omci_olt_profile_state;
+ struct omci_service_config;
+ struct sk_buff;
+@@ -38,6 +40,11 @@ void airoha_gpon_omci_reset_session(struct airoha_gpon_omci *omci);
+ int airoha_gpon_omci_send_dying_gasp(struct airoha_gpon_omci *omci);
+ bool airoha_gpon_omci_receive(void *data, struct sk_buff *skb, u8 channel,
+ 			      u16 gem_port_id, u32 flags);
++int airoha_gpon_omci_classify(void *data, struct sk_buff *skb);
++void airoha_gpon_omci_get_datapath_stats(struct airoha_gpon_omci *omci,
++					 struct omci_datapath_stats *stats);
++bool airoha_gpon_omci_forward(void *data, struct sk_buff *skb, u16 gem_port_id,
++			      bool upstream);
+ 
+ int airoha_gpon_omci_hw_get_ani_topology(void *hw_priv,
+ 					 struct omci_ani_topology *topology);
+@@ -48,12 +55,18 @@ int airoha_gpon_omci_hw_set_tcont(void *hw_priv, u16 entity_id,
+ int airoha_gpon_omci_hw_set_gem_port(void *hw_priv, u16 entity_id,
+ 				     u16 gem_port_id, u16 tcont_entity_id,
+ 				     u8 direction, bool valid, bool encrypted);
++int airoha_gpon_omci_hw_set_tcont_schedule(void *hw_priv, u16 alloc_id,
++					   const u8 *weights);
+ int airoha_gpon_omci_hw_set_uni(void *hw_priv, u16 entity_id, bool enable);
+ int airoha_gpon_omci_hw_replace_service(void *hw_priv,
+ 					const struct omci_service_config *service);
+ int airoha_gpon_omci_hw_delete_service(void *hw_priv, u32 cookie);
+ int airoha_gpon_omci_hw_get_telemetry(void *hw_priv,
+ 				      struct omci_telemetry *telemetry);
++int airoha_gpon_omci_hw_get_link_counters(void *hw_priv,
++					  struct omci_link_counters *counters);
++int airoha_gpon_omci_hw_get_gem_counters(void *hw_priv, u16 gem_port_id,
++					 struct omci_gem_counters *counters);
+ int airoha_gpon_omci_hw_set_olt_profile(void *hw_priv,
+ 					const struct omci_olt_profile_state *state);
+ void airoha_gpon_omci_hw_set_operational(void *hw_priv, bool operational);
+diff --git a/drivers/net/ethernet/airoha/airoha_ploam.c b/drivers/net/ethernet/airoha/airoha_ploam.c
+index bc0478a..31461ad 100644
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -32,6 +32,10 @@ struct ploam_priv {
+ 	enum gpon_state		state;
+ 	u8			onu_id;
+ 	bool			emergency_state;
++	/* O7 for a reason of our own: the OLT cannot lift it. */
++	bool			hold;
++	/* Where a Popup leads that came before the link was usable, or 0 */
++	enum gpon_state		popup_target;
+ 
+ 	u8			sn[8];
+ 	u8			passwd[10];
+@@ -238,6 +242,24 @@ static void ploam_set_state(struct ploam_priv *pp, enum gpon_state new_state)
+ 	 */
+ }
+ 
++/*
++ * Emergency stop by the OLT. It outlives a session, and the hardware layer lets
++ * user space keep it over a reboot.
++ */
++void ploam_set_emergency(struct ploam_priv *pp, bool on)
++{
++	if (pp->emergency_state == on)
++		return;
++
++	pp->emergency_state = on;
++	pp->ops->emergency_changed(pp->hw_priv, on);
++}
++
++bool ploam_get_emergency(const struct ploam_priv *pp)
++{
++	return pp->emergency_state;
++}
++
+ /* -----------------------------------------------------------------------
+  * Downstream message handlers
+  * Each handler is called after ONU-ID and filter checks pass.
+@@ -291,19 +313,22 @@ static void handle_assign_onu_id(struct ploam_priv *pp,
+ 	if (memcmp(&c[1], pp->sn, 8) != 0)
+ 		return;
+ 
+-	/* Transition to O4 first, then program the ONU-ID register */
+-	ploam_set_state(pp, GPON_O4_RANGING);
++	/* Program the ONU-ID register before entering O4 so the MAC accepts O4 ranging */
+ 	pp->onu_id = c[0];
+ 	pp->ops->set_onu_id(pp->hw_priv, pp->onu_id);
++	ploam_set_state(pp, GPON_O4_RANGING);
+ }
+ 
+ /* PLOAM_DOWN_RANGING_TIME (0x04) — unicast */
+-static void handle_ranging_time(struct ploam_priv *pp,
++static void handle_ranging_time(struct ploam_priv *pp, u8 onu_id,
+ 				const u8 c[PLOAM_CONTENT_LEN])
+ {
+ 	u32 new_eqd;
+ 	u8 eqd_type;
+ 
++	/* A delay belongs to one ONU; no OLT can mean it for all of them. */
++	if (onu_id != pp->onu_id)
++		return;
+ 	if (pp->state != GPON_O4_RANGING && pp->state != GPON_O5_OPERATION)
+ 		return;
+ 
+@@ -347,32 +372,34 @@ static void handle_deactivate_onu(struct ploam_priv *pp, u8 onu_id)
+ }
+ 
+ /* PLOAM_DOWN_DISABLE_SN (0x06) — broadcast only */
+-static void handle_disable_sn(struct ploam_priv *pp,
++static void handle_disable_sn(struct ploam_priv *pp, u8 onu_id,
+ 			       const u8 c[PLOAM_CONTENT_LEN])
+ {
+ 	/* c[0]=mode, c[1..8]=SN */
++	bool own = !memcmp(&c[1], pp->sn, 8);
+ 	u8 mode = c[0];
+ 
+-	if (pp->state == GPON_O7_EMERGENCY_STOP) {
+-		if (mode == PLOAM_DISABLE_PARTICIPATE_ALL ||
+-		    (mode == PLOAM_DISABLE_PARTICIPATE &&
+-		     memcmp(&c[1], pp->sn, 8) == 0)) {
+-			pp->emergency_state = false;
+-			/*
+-			 * Activation starts over from O2, without the ONU-ID,
+-			 * the equalization delay or the PLOAM history of the
+-			 * session the OLT stopped.
+-			 */
+-			ploam_reset(pp);
+-			ploam_start(pp);
+-		}
+-	} else if (pp->state != GPON_O1_INITIAL) {
+-		if (mode == PLOAM_DISABLE_DENIED_ALL ||
+-		    (mode == PLOAM_DISABLE_DENIED &&
+-		     memcmp(&c[1], pp->sn, 8) == 0)) {
+-			pp->emergency_state = true;
+-			ploam_set_state(pp, GPON_O7_EMERGENCY_STOP);
+-		}
++	if (onu_id != PLOAM_ONU_BCAST)
++		return;
++
++	if (mode == PLOAM_DISABLE_DENIED_ALL ||
++	    (mode == PLOAM_DISABLE_DENIED && own)) {
++		/* Also in O7: a hold of our own may end before the OLT agrees. */
++		ploam_set_emergency(pp, true);
++		ploam_set_state(pp, GPON_O7_EMERGENCY_STOP);
++	} else if (pp->state == GPON_O7_EMERGENCY_STOP &&
++		   (mode == PLOAM_DISABLE_PARTICIPATE_ALL ||
++		    (mode == PLOAM_DISABLE_PARTICIPATE && own))) {
++		ploam_set_emergency(pp, false);
++		if (pp->hold)
++			return;
++		/*
++		 * Activation starts over from O2, without the ONU-ID, the
++		 * equalization delay or the PLOAM history of the session the
++		 * OLT stopped.
++		 */
++		ploam_reset(pp);
++		ploam_start(pp);
+ 	}
+ }
+ 
+@@ -404,8 +431,10 @@ static void handle_request_password(struct ploam_priv *pp, u8 onu_id)
+ {
+ 	if (onu_id != pp->onu_id)
+ 		return;
+-	if (pp->state == GPON_O5_OPERATION)
++	if (pp->state == GPON_O4_RANGING || pp->state == GPON_O5_OPERATION)
+ 		ploam_send_password(pp);
++	/* Not sent in triples: every request wants an answer. */
++	pp->dedup_prev_valid = false;
+ }
+ 
+ /* PLOAM_DOWN_ASSIGN_ALLOC_ID (0x0A) — unicast */
+@@ -427,14 +456,30 @@ static void handle_assign_alloc_id(struct ploam_priv *pp,
+ 	/* c[2]=type: 0x01=allocate, 0xFF=deallocate */
+ 	allocate = (c[2] == 0x01);
+ 
++	/* Acknowledge before datapath reconciliation so OLT PLOAM timers do not stall */
++	ploam_make_dm_bytes(dm_bytes, onu_id, type, c);
++	ploam_send_ack(pp, type, dm_bytes);
+ 	if (alloc_id != pp->onu_id)
+ 		pp->ops->set_alloc_id(pp->hw_priv, alloc_id, allocate);
++	return;
+ 
+ send_ack:
+ 	ploam_make_dm_bytes(dm_bytes, onu_id, type, c);
+ 	ploam_send_ack(pp, type, dm_bytes);
+ }
+ 
++/*
++ * The receiver may deliver a Popup before the PHY has settled. Leaving O6 then
++ * would look like another loss of signal, so wait for ploam_notify_link().
++ */
++static void ploam_popup(struct ploam_priv *pp, enum gpon_state target)
++{
++	if (pp->ops->link_ready(pp->hw_priv))
++		ploam_set_state(pp, target);
++	else
++		pp->popup_target = target;
++}
++
+ /* PLOAM_DOWN_POPUP (0x0C) — broadcast or unicast */
+ static void handle_popup(struct ploam_priv *pp, u8 onu_id)
+ {
+@@ -443,10 +488,8 @@ static void handle_popup(struct ploam_priv *pp, u8 onu_id)
+ 	if (pp->state != GPON_O6_POPUP)
+ 		return;
+ 
+-	if (onu_id == PLOAM_ONU_BCAST)
+-		ploam_set_state(pp, GPON_O4_RANGING);
+-	else
+-		ploam_set_state(pp, GPON_O5_OPERATION);
++	ploam_popup(pp, onu_id == PLOAM_ONU_BCAST ? GPON_O4_RANGING :
++						    GPON_O5_OPERATION);
+ }
+ 
+ /* PLOAM_DOWN_REQUEST_KEY (0x0D) — unicast */
+@@ -564,7 +607,7 @@ static void handle_swift_popup(struct ploam_priv *pp, u8 onu_id)
+ 	if (onu_id != PLOAM_ONU_BCAST)
+ 		return;
+ 	if (pp->state == GPON_O6_POPUP)
+-		ploam_set_state(pp, GPON_O5_OPERATION);
++		ploam_popup(pp, GPON_O5_OPERATION);
+ }
+ 
+ /* PLOAM_DOWN_RANGING_ADJUSTMENT (0x17) — unicast or broadcast */
+@@ -639,9 +682,19 @@ void ploam_reset(struct ploam_priv *pp)
+ 	pp->eqd                  = 0;
+ 	pp->dedup_prev_valid     = false;
+ 	pp->dedup_same_cnt       = 0;
++	pp->hold                 = false;
+ 	/* emergency_state is sticky: only cleared by Disable_SN PARTICIPATE */
+ }
+ 
++/* The PHY has a usable link: begin an activation or finish a Popup. */
++void ploam_notify_link(struct ploam_priv *pp)
++{
++	if (pp->state == GPON_O6_POPUP && pp->popup_target)
++		ploam_set_state(pp, pp->popup_target);
++	else
++		ploam_start(pp);
++}
++
+ void ploam_start(struct ploam_priv *pp)
+ {
+ 	if (pp->state != GPON_O1_INITIAL)
+@@ -656,12 +709,31 @@ void ploam_start(struct ploam_priv *pp)
+ 						  GPON_O2_STANDBY);
+ }
+ 
++/*
++ * Hold GPON upstream dark in O7 without setting the OLT-owned sticky
++ * emergency_state flag (used for fail-closed identity/calibration gating,
++ * a transmitter that emits outside its bursts and rapid Deactivate_ONU-ID
++ * backoff). Only ploam_reset() ends it: the OLT does not know the reason.
++ */
++void ploam_enter_hold_o7(struct ploam_priv *pp)
++{
++	pp->hold = true;
++	ploam_set_state(pp, GPON_O7_EMERGENCY_STOP);
++}
++
+ void ploam_handle_downstream(struct ploam_priv *pp,
+ 			     const struct ploam_msg *msg)
+ {
+ 	u8 onu_id, type;
+ 	u8 content[PLOAM_CONTENT_LEN];
+ 
++	/*
++	 * Nothing applies in O1. Leave the duplicate filter alone too, or the
++	 * first Upstream_Overhead in O2 may look like a repeat.
++	 */
++	if (pp->state == GPON_O1_INITIAL)
++		return;
++
+ 	ploam_unpack(msg, &onu_id, &type, content);
+ 
+ 	/* Drop messages not addressed to us */
+@@ -680,13 +752,13 @@ void ploam_handle_downstream(struct ploam_priv *pp,
+ 		handle_assign_onu_id(pp, onu_id, content);
+ 		break;
+ 	case PLOAM_DOWN_RANGING_TIME:
+-		handle_ranging_time(pp, content);
++		handle_ranging_time(pp, onu_id, content);
+ 		break;
+ 	case PLOAM_DOWN_DEACTIVATE_ONU_ID:
+ 		handle_deactivate_onu(pp, onu_id);
+ 		break;
+ 	case PLOAM_DOWN_DISABLE_SN:
+-		handle_disable_sn(pp, content);
++		handle_disable_sn(pp, onu_id, content);
+ 		break;
+ 	case PLOAM_DOWN_ENCRYPTED_PORT_ID:
+ 		handle_encrypted_port_id(pp, onu_id, type, content);
+@@ -749,11 +821,33 @@ void ploam_notify_ber(struct ploam_priv *pp, u32 bip_count)
+ 
+ void ploam_notify_los(struct ploam_priv *pp)
+ {
+-	/* LOS while operational: transition to O6 (popup state).
+-	 * The TO2 timer in the hardware layer will reset to O1 if no
+-	 * Popup / Swift_Popup is received within 100 ms. */
+-	if (pp->state == GPON_O5_OPERATION)
++	switch (pp->state) {
++	case GPON_O2_STANDBY:
++	case GPON_O3_SERIAL_NUMBER:
++	case GPON_O4_RANGING:
++		/*
++		 * G.984.3: a loss of signal or frame before O5 ends the
++		 * activation. ploam_start() begins a new one, without the
++		 * ONU-ID of this one, when the light is back.
++		 */
++		ploam_reset(pp);
++		pp->ops->state_changed(pp->hw_priv, GPON_O1_INITIAL);
++		break;
++	case GPON_O5_OPERATION:
++		/*
++		 * The TO2 timer in the hardware layer will reset to O1 if no
++		 * Popup / Swift_Popup is received within 100 ms.
++		 *
++		 * A Popup copy that came while still in O5 was ignored but
++		 * counted: it must not make the next ones look like repeats.
++		 */
++		pp->dedup_prev_valid = false;
++		pp->popup_target = 0;
+ 		ploam_set_state(pp, GPON_O6_POPUP);
++		break;
++	default:
++		break;
++	}
+ }
+ 
+ enum gpon_state ploam_get_state(const struct ploam_priv *pp)
+diff --git a/drivers/net/ethernet/airoha/airoha_ploam.h b/drivers/net/ethernet/airoha/airoha_ploam.h
+index 86a6af2..4ed33bf 100644
+--- a/drivers/net/ethernet/airoha/airoha_ploam.h
++++ b/drivers/net/ethernet/airoha/airoha_ploam.h
+@@ -112,6 +112,8 @@ struct ploam_msg {
+  * @state_changed: ONU activation state has changed; start/stop TO1/TO2 timers,
+  *   manage carrier, MBI interface, etc.
+  * @deactivate: OLT sent Deactivate_ONU; trigger a full hardware disable/reset.
++ * @emergency_changed: the OLT disabled this ONU, or allowed it again.
++ * @link_ready: the PHY has a usable downstream link.
+  */
+ struct ploam_ops {
+ 	void (*send_upstream)(void *priv, const struct ploam_msg *msg, int times);
+@@ -131,6 +133,8 @@ struct ploam_ops {
+ 	void (*set_alloc_id)(void *priv, u16 alloc_id, bool allocate);
+ 	void (*state_changed)(void *priv, enum gpon_state state);
+ 	void (*deactivate)(void *priv);
++	void (*emergency_changed)(void *priv, bool on);
++	bool (*link_ready)(void *priv);
+ };
+ 
+ struct ploam_priv;
+@@ -143,6 +147,9 @@ void ploam_set_identity(struct ploam_priv *pp, const u8 sn[8],
+ 			const u8 passwd[10]);
+ void ploam_reset(struct ploam_priv *pp);
+ void ploam_start(struct ploam_priv *pp);
++void ploam_enter_hold_o7(struct ploam_priv *pp);
++void ploam_set_emergency(struct ploam_priv *pp, bool on);
++bool ploam_get_emergency(const struct ploam_priv *pp);
+ 
+ /* Downstream processing — call from the HW interrupt handler */
+ void ploam_handle_downstream(struct ploam_priv *pp,
+@@ -152,6 +159,7 @@ void ploam_handle_downstream(struct ploam_priv *pp,
+ void ploam_notify_dying_gasp(struct ploam_priv *pp);
+ void ploam_notify_ber(struct ploam_priv *pp, u32 bip_count);
+ void ploam_notify_los(struct ploam_priv *pp);
++void ploam_notify_link(struct ploam_priv *pp);
+ 
+ /* State queries */
+ enum gpon_state ploam_get_state(const struct ploam_priv *pp);
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 800bc09..3b218f5 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -51,6 +51,65 @@
+ #include "airoha_regs.h"
+ #include "airoha_ploam.h"
+ 
++/*
++ * The vendor firmware of the EN7523 boards uses a guard time of 20 bits for
++ * every OLT and puts the preamble lengths into other bits of G_PLOu_PRMBL_TYPE1_2
++ * than this driver. Both ways have reached O5 on real hardware, so this only
++ * serves to compare them on a new board.
++ */
++static bool gpon_vendor_overhead;
++module_param(gpon_vendor_overhead, bool, 0644);
++MODULE_PARM_DESC(gpon_vendor_overhead,
++		 "program guard time and preamble lengths like the vendor firmware (default 0)");
++
++/*
++ * An ONU that the OLT disabled has to stay dark after a restart too. The
++ * activation begins with the probe, so the stored state must come with it.
++ */
++static bool gpon_emergency_stop;
++module_param(gpon_emergency_stop, bool, 0400);
++MODULE_PARM_DESC(gpon_emergency_stop,
++		 "the OLT had disabled this ONU before the restart: stay in O7 until it allows the ONU again (default 0)");
++
++static bool gpon_listen_only = true;
++module_param(gpon_listen_only, bool, 0400);
++MODULE_PARM_DESC(gpon_listen_only,
++		 "receive from the OLT with the transmitter off, whatever the OLT says (default 1; 0 may switch the laser on)");
++
++static bool xpon_allow_uncalibrated = false;
++module_param(xpon_allow_uncalibrated, bool, 0644);
++MODULE_PARM_DESC(xpon_allow_uncalibrated,
++		 "allow GPON TX without valid BoB calibration (default 0: fail-closed)");
++
++static bool xpon_s1_sleep_init = true;
++module_param(xpon_s1_sleep_init, bool, 0600);
++MODULE_PARM_DESC(xpon_s1_sleep_init,
++		 "initialize GPON S1 sleep window registers in gpon_dev_init (default 1)");
++
++static bool gpon_check_tx_prereqs(struct xpon_priv *priv,
++				  bool *serial_ok, bool *cal_ok)
++{
++	struct optical_frontend_state st = {};
++	bool sn_ok, bob_ok;
++
++	sn_ok = priv->identity.serial_source != OMCI_CONFIG_SOURCE_UNSPEC &&
++		priv->identity.serial_source != OMCI_CONFIG_SOURCE_DEFAULT;
++	if (!priv->frontend || xpon_allow_uncalibrated) {
++		bob_ok = true;
++	} else if (optical_frontend_get_state(priv->frontend, &st) == 0 &&
++		   (st.valid & OPTICAL_FRONTEND_STATE_F_CALIBRATED)) {
++		bob_ok = st.calibrated;
++	} else {
++		bob_ok = false;
++	}
++
++	if (serial_ok)
++		*serial_ok = sn_ok;
++	if (cal_ok)
++		*cal_ok = bob_ok;
++	return sn_ok && bob_ok && !READ_ONCE(priv->phy_rogue);
++}
++
+ /* Linux 6.18 replaced from_timer() with timer_container_of().
+  * Keep the driver buildable on older kernel trees as well.
+  */
+@@ -131,6 +190,20 @@ static int airoha_xpon_tx_enable(struct xpon_priv *priv, bool enable)
+ 		}
+ 	}
+ 
++	if (enable && priv->frontend) {
++		struct optical_frontend_state st = {};
++
++		ret = optical_frontend_get_state(priv->frontend, &st);
++		if (ret || !st.ready || st.tx_fault ||
++		    (!xpon_allow_uncalibrated && !st.calibrated)) {
++			dev_warn(priv->dev,
++				 "refusing xPON TX enable (ret=%d ready=%u tx_fault=%u cal=%u)\n",
++				 ret, st.ready, st.tx_fault, st.calibrated);
++			airoha_xpon_phy_set_tx_enable(priv->phy, false);
++			return ret ? ret : -EACCES;
++		}
++	}
++
+ 	if (priv->frontend) {
+ 		ret = optical_frontend_tx_enable(priv->frontend, enable);
+ 		if (ret != -EOPNOTSUPP && ret) {
+@@ -408,8 +481,8 @@ static int airoha_xpon_reset_mac(struct xpon_priv *priv)
+ 		return 0;
+ 
+ 	/*
+-	 * EN7528 gponDevResetCtrl(XPON_ENABLE) stops both the legacy MBI and
+-	 * the newer MPI before asserting the MAC reset.  The reset itself can
++	 * EN7528 and EN7523 gponDevResetCtrl(XPON_ENABLE) stops both the legacy
++	 * MBI and the newer MPI before asserting the MAC reset.  The reset itself can
+ 	 * clear the stop request, so the vendor sequence applies it again after
+ 	 * reset and only releases both interfaces from gpon_prepare_hardware().
+ 	 */
+@@ -540,6 +613,50 @@ static int gpon_set_mpi_stop(struct xpon_priv *priv, bool stop)
+ 					 1, 200);
+ }
+ 
++/*
++ * EN7523: bring the GPON MAC block (0x1fb64000) out of reset without clobbering
++ * the already-initialised PON PHY (0x1faf0000) or switching SSR3 to SGMII.
++ *
++ * 1) Ensure SCU SSR3[14:13] = 0x0 (GPON/xPON mode, NOT 0x2 SGMII).
++ * 2) Deassert XSI_MAC_RST/XSI_PHY_RST (RST_CTRL2 bits 7..8) via RMW without
++ *    touching RST_CTRL2 bit 0 (XPON_PHY_RST), which phy-airoha-xpon owns.
++ * 3) Deassert XPON_MAC_RST (RST_CTRL1 bit 31) so the GPON MAC register window
++ *    decodes cleanly instead of returning 0xdeadbeef.
++ */
++static void airoha_xpon_en7523_scu_clock_reset(struct xpon_priv *priv)
++{
++	u32 rst1_pre, rst2_pre, ssr3_pre, wan_pre, rst1, rst2, ssr3;
++
++	if (priv->match_data->version != airoha_en7523 || !priv->scu)
++		return;
++
++	regmap_read(priv->scu, EN7523_SCU_RST_CFG1, &rst1_pre);
++	regmap_read(priv->scu, EN7523_SCU_RST_CFG, &rst2_pre);
++	regmap_read(priv->scu, EN7523_SCU_SSR3, &ssr3_pre);
++	regmap_read(priv->scu, XPON_SCU_WAN_CONF, &wan_pre);
++	dev_info(priv->dev,
++		 "EN7523 SCU before: RST_CTRL1=%#010x RST_CTRL2=%#010x SSR3=%#010x WAN_CONF=%#010x GPON_MBI=%#010x\n",
++		 rst1_pre, rst2_pre, ssr3_pre, wan_pre,
++		 gpon_read(priv, GPON_MBI_MPI_STOP));
++
++	regmap_update_bits(priv->scu, EN7523_SCU_SSR3,
++			   EN7523_SCU_SSR3_PON_MODE, EN7523_SCU_SSR3_PON_GPON);
++	regmap_clear_bits(priv->scu, EN7523_SCU_RST_CFG,
++			  EN7523_SCU_RST_CFG_XSI_MASK);
++	regmap_clear_bits(priv->scu, EN7523_SCU_RST_CFG1,
++			  EN7523_SCU_RST_CFG1_XPON_MAC);
++	usleep_range(1000, 1100);
++
++	regmap_read(priv->scu, EN7523_SCU_RST_CFG1, &rst1);
++	regmap_read(priv->scu, EN7523_SCU_RST_CFG, &rst2);
++	regmap_read(priv->scu, EN7523_SCU_SSR3, &ssr3);
++	dev_info(priv->dev,
++		 "EN7523 SCU after: RST_CTRL1=%#010x RST_CTRL2=%#010x SSR3=%#010x GPON[0x0]=%#010x GPON[0x160]=%#010x GTC_CNT=%#010x\n",
++		 rst1, rst2, ssr3, gpon_read(priv, 0x0),
++		 gpon_read(priv, GPON_MBI_MPI_STOP),
++		 gpon_read(priv, GPON_DBG_RX_GTC_CNT));
++}
++
+ static int gpon_set_fe_mode(struct xpon_priv *priv)
+ {
+ 	return airoha_xpon_set_fe_mode(priv->dev, priv->gdm_dev,
+@@ -557,6 +674,9 @@ static int gpon_prepare_hardware(struct xpon_priv *priv)
+ 	u32 mbi, stop_mask = MBI_RX_STOP | MBI_TX_STOP;
+ 	int ret;
+ 
++	/* Must run BEFORE the first GPON register read in this function. */
++	airoha_xpon_en7523_scu_clock_reset(priv);
++
+ 	dev_dbg(priv->dev,
+ 		"GPON prepare: mbi=%#08x activation=%#08x int_status=%#08x int_enable=%#08x\n",
+ 		gpon_read(priv, GPON_MBI_MPI_STOP),
+@@ -697,6 +817,8 @@ static void gpon_reset_activation_context(struct xpon_priv *priv)
+ 
+ static int gpon_dev_init(struct xpon_priv *priv)
+ {
++	u32 old_cnt, old_cfg, new_cnt, new_cfg;
++
+ 	/*
+ 	 * Reset all activation state that can survive an optical or interface
+ 	 * restart. Do not sweep the indirect GEM/T-CONT tables here; the EN7523
+@@ -707,6 +829,23 @@ static int gpon_dev_init(struct xpon_priv *priv)
+ 	memset(priv->tcont_alloc_id, 0xff, sizeof(priv->tcont_alloc_id));
+ 	memset(priv->tcont_entity_id, 0xff, sizeof(priv->tcont_entity_id));
+ 	mutex_unlock(&priv->tcont_lock);
++
++	old_cnt = gpon_read(priv, GPON_SLEEP_CNT);
++	old_cfg = gpon_read(priv, GPON_SLEEP_GLB_CFG);
++	if (READ_ONCE(xpon_s1_sleep_init)) {
++		gpon_write(priv, GPON_SLEEP_CNT, GPON_SLEEP_CNT_DEFAULT);
++		gpon_set_bits(priv, GPON_SLEEP_GLB_CFG,
++			      GPON_SLEEP_GLB_CFG_CNT_EN);
++		new_cnt = gpon_read(priv, GPON_SLEEP_CNT);
++		new_cfg = gpon_read(priv, GPON_SLEEP_GLB_CFG);
++		dev_info(priv->dev,
++			 "GPON S1 sleep window init: cnt=%#010x->%#010x cfg=%#010x->%#010x\n",
++			 old_cnt, new_cnt, old_cfg, new_cfg);
++	} else {
++		dev_info(priv->dev,
++			 "GPON S1 sleep window SKIPPED (param-disabled): cnt=%#010x cfg=%#010x\n",
++			 old_cnt, old_cfg);
++	}
+ 	dev_dbg(priv->dev,
+ 		"GPON activation reset: onu=%#x state=%#x rsp=%#x pre=%#x eqd=%#x\n",
+ 		gpon_read(priv, GPON_ONU_ID),
+@@ -990,6 +1129,54 @@ static int gpon_read_gem_port_hw(struct xpon_priv *priv, u16 gem_port_id,
+ 	return 0;
+ }
+ 
++/*
++ * The MAC keeps counters only for valid GEM ports, packed one after another. It
++ * finds those of a port from the number of valid ports below its group of 16.
++ */
++static void gpon_update_gem_mib_index(struct xpon_priv *priv, u16 gem_port_id,
++				      bool valid)
++{
++	unsigned int group = gem_port_id / MIB_GEMS_PER_GROUP;
++
++	mutex_lock(&priv->gem_mib_lock);
++	if (test_bit(gem_port_id, priv->valid_gems) == valid)
++		goto unlock;
++	__assign_bit(gem_port_id, priv->valid_gems, valid);
++	if (priv->match_data->version != airoha_en7523)
++		goto unlock;
++
++	while (++group < GPON_MAX_GEM_ID / MIB_GEMS_PER_GROUP) {
++		unsigned int start = bitmap_weight(priv->valid_gems,
++						   group * MIB_GEMS_PER_GROUP);
++
++		gpon_write(priv, GPON_MIB_IDX_CTRL, MIB_IDX_WRITE |
++			   FIELD_PREP(MIB_IDX_GROUP_MASK, group) |
++			   FIELD_PREP(MIB_IDX_START_MASK, start));
++		if (gpon_wait_bits(priv, GPON_MIB_IDX_STS, MIB_IDX_DONE,
++				   GPON_CMD_TIMEOUT_US)) {
++			dev_warn_once(priv->dev,
++				      "GPON: the counters per GEM port may be wrong\n");
++			break;
++		}
++	}
++unlock:
++	mutex_unlock(&priv->gem_mib_lock);
++}
++
++static int gpon_read_gem_mib(struct xpon_priv *priv, u16 gem_port_id, u8 type,
++			     u64 *value)
++{
++	gpon_write(priv, GPON_MIB_CTRL_STS, FIELD_PREP(MIB_TYPE_MASK, type) |
++		   FIELD_PREP(MIB_GEM_ID_MASK, gem_port_id));
++	if (gpon_wait_bits(priv, GPON_MIB_CTRL_STS, MIB_CMD_DONE,
++			   GPON_CMD_TIMEOUT_US))
++		return -ETIMEDOUT;
++	*value = (u64)gpon_read(priv, GPON_MIB_RDATA_H32) << 32 |
++		 gpon_read(priv, GPON_MIB_RDATA_L32);
++
++	return 0;
++}
++
+ static int gpon_set_gem_port_hw(struct xpon_priv *priv, u16 gem_port_id,
+ 				bool valid, bool encrypted)
+ {
+@@ -1023,8 +1210,10 @@ static int gpon_set_gem_port_hw(struct xpon_priv *priv, u16 gem_port_id,
+ 		ret = gpon_read_gem_port_hw(priv, gem_port_id,
+ 					    &read_valid, &read_encrypted);
+ 		if (!ret && read_valid == valid &&
+-		    read_encrypted == (valid && encrypted))
++		    read_encrypted == (valid && encrypted)) {
++			gpon_update_gem_mib_index(priv, gem_port_id, valid);
+ 			return 0;
++		}
+ 
+ 		usleep_range(10, 20);
+ 	}
+@@ -1143,6 +1332,36 @@ static inline u32 gpon_ploam_read_word(struct xpon_priv *priv)
+ 	return gpon_read(priv, GPON_PLOAMd_RDATA);
+ }
+ 
++/*
++ * Empty the FIFO before a session. What is in it is left from the last one, and
++ * its interrupt status is gone: a full FIFO would never raise another. A part
++ * of a message would even shift all later ones, which are read as three words
++ * each. The OLT repeats what matters for the activation. Only for use with the
++ * MAC interrupt masked and after its status was cleared, so that a message that
++ * comes in meanwhile is not lost.
++ */
++static void gpon_ploam_flush_fifo(struct xpon_priv *priv)
++{
++	unsigned int words = 0;
++	int budget = 1024;
++
++	do {
++		while (budget && (gpon_read(priv, GPON_PLOAMd_FIFO_STS) &
++				  PLOAMd_FIFO_USED_MASK)) {
++			gpon_ploam_read_word(priv);
++			words++;
++			budget--;
++		}
++		/* the rest of a message on its way in? */
++		udelay(5);
++	} while (budget && (gpon_read(priv, GPON_PLOAMd_FIFO_STS) &
++			    PLOAMd_FIFO_USED_MASK));
++
++	if (words)
++		dev_info(priv->dev, "GPON PLOAM FIFO: %u old words dropped%s\n",
++			 words, budget ? "" : ", still not empty");
++}
++
+ static inline void gpon_ploam_write_word(struct xpon_priv *priv, u32 val)
+ {
+ 	/* Keep the same register/protocol ordering for upstream messages. */
+@@ -1188,20 +1407,25 @@ static void gpon_hw_send_ploam(struct xpon_priv *priv,
+ 			onu_id, type, times, msg->value[0], msg->value[1], msg->value[2]);
+ 
+ 	for (t = 0; t < times; t++) {
++		unsigned long flags;
+ 		u32 avail;
+-		int ret;
++		int wait_ret;
++
++		spin_lock_irqsave(&priv->ploam_tx_lock, flags);
++		wait_ret = gpon_wait_ploam_tx_space(priv, &avail);
++		if (!wait_ret) {
++			gpon_ploam_write_word(priv, msg->value[0]);
++			gpon_ploam_write_word(priv, msg->value[1]);
++			gpon_ploam_write_word(priv, msg->value[2]);
++		}
++		spin_unlock_irqrestore(&priv->ploam_tx_lock, flags);
+ 
+-		ret = gpon_wait_ploam_tx_space(priv, &avail);
+-		if (ret) {
++		if (wait_ret) {
+ 			dev_warn_ratelimited(priv->dev,
+ 					     "PLOAM TX FIFO timeout: avail=%u requested_words=%u copy=%d/%d\n",
+ 					     avail, PLOAM_WORDS, t + 1, times);
+ 			break;
+ 		}
+-
+-		gpon_ploam_write_word(priv, msg->value[0]);
+-		gpon_ploam_write_word(priv, msg->value[1]);
+-		gpon_ploam_write_word(priv, msg->value[2]);
+ 	}
+ }
+ 
+@@ -1251,16 +1475,28 @@ static bool gpon_ploam_rx_queue_pop(struct xpon_priv *priv,
+ static void gpon_fastpath_assign_onu_id(struct xpon_priv *priv,
+ 					const struct ploam_msg *msg)
+ {
++	u8 onu_hdr = msg->value[0] >> 24;
++	u8 msg_id = (msg->value[0] >> 16) & 0xff;
+ 	u8 msg_sn[8];
+ 	u8 onu_id;
+ 
+-	if ((msg->value[0] >> 24) != PLOAM_ONU_BCAST ||
+-	    ((msg->value[0] >> 16) & 0xff) != PLOAM_DOWN_ASSIGN_ONU_ID)
++	if (msg_id == PLOAM_DOWN_RANGING_TIME) {
++		atomic_inc(&priv->diag_range_seen);
+ 		return;
++	}
++
++	if (msg_id != PLOAM_DOWN_ASSIGN_ONU_ID)
++		return;
++
++	atomic_inc(&priv->diag_assign_seen);
++	if (onu_hdr != PLOAM_ONU_BCAST)
++		return;
++	atomic_inc(&priv->diag_assign_bcast);
+ 
+ 	if ((gpon_read(priv, GPON_ACTIVATION_ST) & 0x7) !=
+ 	    GPON_O3_SERIAL_NUMBER)
+ 		return;
++	atomic_inc(&priv->diag_assign_o3);
+ 
+ 	msg_sn[0] = msg->value[0];
+ 	msg_sn[1] = msg->value[1] >> 24;
+@@ -1272,6 +1508,7 @@ static void gpon_fastpath_assign_onu_id(struct xpon_priv *priv,
+ 	msg_sn[7] = msg->value[2] >> 8;
+ 	if (memcmp(msg_sn, priv->hw_sn, sizeof(msg_sn)))
+ 		return;
++	atomic_inc(&priv->diag_assign_match);
+ 
+ 	onu_id = (msg->value[0] >> 8) & ONU_ID_MASK;
+ 
+@@ -1290,7 +1527,10 @@ static void gpon_fastpath_assign_onu_id(struct xpon_priv *priv,
+ static void gpon_drain_ploam_fifo_irq(struct xpon_priv *priv)
+ {
+ 	int budget = GPON_PLOAM_RX_QUEUE_LEN - 1;
++	unsigned long flags;
+ 
++	/* The poll and the interrupt must not share out one message. */
++	spin_lock_irqsave(&priv->ploam_rx_lock, flags);
+ 	while (budget--) {
+ 		struct ploam_msg msg;
+ 		u32 depth;
+@@ -1305,7 +1545,33 @@ static void gpon_drain_ploam_fifo_irq(struct xpon_priv *priv)
+ 		msg.value[2] = gpon_ploam_read_word(priv);
+ 
+ 		gpon_fastpath_assign_onu_id(priv, &msg);
+-		gpon_ploam_rx_queue_push(priv, &msg);
++		if (!gpon_ploam_rx_queue_push(priv, &msg))
++			dev_warn_ratelimited(priv->dev,
++					    "GPON PLOAM RX queue full; dropped type=%#04x\n",
++					    (msg.value[0] >> 16) & 0xff);
++	}
++	spin_unlock_irqrestore(&priv->ploam_rx_lock, flags);
++}
++
++static bool gpon_ploam_log_o5_type(enum gpon_state st, u8 type)
++{
++	switch (type) {
++	case PLOAM_DOWN_DEACTIVATE_ONU_ID:
++	case PLOAM_DOWN_DISABLE_SN:
++	case PLOAM_DOWN_ENCRYPTED_PORT_ID:
++	case PLOAM_DOWN_REQUEST_PASSWORD:
++	case PLOAM_DOWN_REQUEST_KEY:
++	case PLOAM_DOWN_CONFIGURE_PORT_ID:
++	case PLOAM_DOWN_RANGING_ADJUSTMENT:
++	case PLOAM_DOWN_SLEEP_ALLOW:
++		return true;
++	case PLOAM_DOWN_RANGING_TIME:
++	case PLOAM_DOWN_POPUP:
++	case PLOAM_DOWN_KEY_SWITCHING_TIME:
++	case PLOAM_DOWN_SWIFT_POPUP:
++		return st >= GPON_O5_OPERATION;
++	default:
++		return false;
+ 	}
+ }
+ 
+@@ -1314,10 +1580,25 @@ static void gpon_process_ploam_queue(struct xpon_priv *priv)
+ 	struct ploam_msg msg;
+ 
+ 	while (gpon_ploam_rx_queue_pop(priv, &msg)) {
++		u8 onu = msg.value[0] >> 24;
++		u8 type = (msg.value[0] >> 16) & 0xff;
++		u8 my_onu = ploam_get_onu_id(priv->ploam);
++		enum gpon_state st = ploam_get_state(priv->ploam);
++
++		if ((onu == PLOAM_ONU_BCAST ||
++		     (my_onu != PLOAM_ONU_UNASSIGNED && onu == my_onu)) &&
++		    gpon_ploam_log_o5_type(st, type))
++			dev_info_ratelimited(priv->dev,
++					     "GPON PLOAM O5 RX: st=%u onu=%u type=%#04x words=%08x/%08x/%08x\n",
++					     st, onu, type, msg.value[0],
++					     msg.value[1], msg.value[2]);
++
+ 		dev_dbg(priv->dev,
+ 			"PLOAM RX: onu=%u type=%#04x words=%08x/%08x/%08x\n",
+-			msg.value[0] >> 24, (msg.value[0] >> 16) & 0xff,
+-			msg.value[0], msg.value[1], msg.value[2]);
++			onu, type, msg.value[0], msg.value[1], msg.value[2]);
++		if (type < 32)
++			WRITE_ONCE(priv->ploam_rx_types,
++				   priv->ploam_rx_types | BIT(type));
+ 		ploam_handle_downstream(priv->ploam, &msg);
+ 	}
+ }
+@@ -1362,7 +1643,7 @@ static void gpon_cb_set_eqd_o4(void *hw_priv, u32 byte_delay, u32 bit_delay)
+ {
+ 	struct xpon_priv *priv = hw_priv;
+ 
+-	dev_info(priv->dev, "GPON O4 EqD: byte_delay=%u bit_delay=%u\n",
++	dev_dbg(priv->dev, "GPON O4 EqD: byte_delay=%u bit_delay=%u\n",
+ 		 byte_delay, bit_delay);
+ 	priv->byte_delay = byte_delay;
+ 	priv->bit_delay  = bit_delay;
+@@ -1398,7 +1679,17 @@ static void gpon_cb_adjust_eqd_o5(void *hw_priv, u32 new_eqd)
+ 		B = K & 7;
+ 		a = (((int_byte_delay + (A & 3)) <= 3) ? 0 : 8) +
+ 		    (A - (A & 3)) - (A & 3);
+-		priv->byte_delay += (u32)(a << 3);
++		{
++			s64 next = (s64)priv->byte_delay + (s64)a * 8;
++
++			if (next < 0 || next > U32_MAX) {
++				dev_err(priv->dev,
++					"GPON O5 EqD byte_delay overflow (%lld); rejecting\n",
++					next);
++				return;
++			}
++			priv->byte_delay = (u32)next;
++		}
+ 		priv->bit_delay   = (u32)B;
+ 	} else {
+ 		K = -delta - (int)priv->bit_delay;
+@@ -1406,7 +1697,17 @@ static void gpon_cb_adjust_eqd_o5(void *hw_priv, u32 new_eqd)
+ 		B = (A << 3) - K;
+ 		a = ((int_byte_delay >= (A & 3)) ? 0 : 8) +
+ 		    (A - (A & 3)) - (A & 3);
+-		priv->byte_delay -= (u32)(a << 3);
++		{
++			s64 next = (s64)priv->byte_delay - (s64)a * 8;
++
++			if (next < 0 || next > U32_MAX) {
++				dev_err(priv->dev,
++					"GPON O5 EqD byte_delay underflow (%lld); rejecting\n",
++					next);
++				return;
++			}
++			priv->byte_delay = (u32)next;
++		}
+ 		priv->bit_delay   = (u32)B;
+ 	}
+ 
+@@ -1451,7 +1752,7 @@ static void gpon_cb_set_overhead(void *hw_priv,
+ 	if (priv->match_data->gpon_guard_bits_override)
+ 		effective_guard_bits =
+ 			priv->match_data->gpon_guard_bits_override;
+-	else if (!effective_guard_bits)
++	else if (!effective_guard_bits || gpon_vendor_overhead)
+ 		effective_guard_bits = GPON_PHY_GUARD_BIT_NUM;
+ 
+ 	dev_info(priv->dev,
+@@ -1469,9 +1770,12 @@ static void gpon_cb_set_overhead(void *hw_priv,
+ 			 "failed to program GPON PHY overhead: %d\n", ret);
+ 
+ 	gpon_write(priv, GPON_PLOu_GUARD_BIT, effective_guard_bits);
++	priv->overhead_bits = effective_guard_bits + t1_pbits + t2_pbits;
+ 
+ 	/* G_PLOu_PRMBL_TYPE1_2: t1 in upper 16 bits, t2 in lower 16 bits */
+ 	prmbl = ((u32)t1_pbits << 16) | t2_pbits;
++	if (gpon_vendor_overhead)
++		prmbl = ((u32)t2_pbits << 8) | t1_pbits;
+ 	gpon_write(priv, GPON_PLOu_PRMBL_TYPE1_2, prmbl);
+ 
+ 	/* G_PRE_ASSIGNED_DLY */
+@@ -1524,9 +1828,24 @@ static void gpon_cb_set_overhead(void *hw_priv,
+ static void gpon_cb_set_t3_preamble(void *hw_priv, u8 o3_t3, u8 o5_t3)
+ {
+ 	struct xpon_priv *priv = hw_priv;
++	unsigned int room;
+ 	u32 val;
+ 	int ret;
+ 
++	/*
++	 * The hardware holds 128 bytes of burst overhead. The vendor firmware
++	 * shortens the type 3 preamble when the OLT asks for more in all.
++	 */
++	room = GPON_OVERHEAD_MAX - (priv->overhead_bits +
++		(gpon_read(priv, GPON_PLOu_DELM_BIT) & 0xff)) / 8;
++	if (o3_t3 > room || o5_t3 > room) {
++		dev_warn(priv->dev,
++			 "GPON T3 preamble %u/%u bytes: only %u fit\n",
++			 o3_t3, o5_t3, room);
++		o3_t3 = min_t(unsigned int, o3_t3, room);
++		o5_t3 = min_t(unsigned int, o5_t3, room);
++	}
++
+ 	/*
+ 	 * G_PLOu_PRMBL_TYPE3:
+ 	 *   bit 24    ebl_en
+@@ -1658,15 +1977,69 @@ static ssize_t gpon_bip_show(struct device *dev, struct device_attribute *attr,
+ }
+ static DEVICE_ATTR_RO(gpon_bip);
+ 
+-static struct attribute *gpon_bip_attrs[] = {
++static ssize_t gpon_emergency_stop_show(struct device *dev,
++					struct device_attribute *attr,
++					char *buf)
++{
++	struct xpon_priv *priv = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", ploam_get_emergency(priv->ploam));
++}
++static DEVICE_ATTR_RO(gpon_emergency_stop);
++
++/* Bit n of types: a message of type n came since the driver started. */
++static ssize_t gpon_ploam_rx_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct xpon_priv *priv = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "messages=%u dropped=%u types=%#x\n",
++			  READ_ONCE(priv->ploam_rx_messages),
++			  READ_ONCE(priv->ploam_rx_drops),
++			  READ_ONCE(priv->ploam_rx_types));
++}
++static DEVICE_ATTR_RO(gpon_ploam_rx);
++
++/* Frames that were dropped because the OLT wants it so */
++static ssize_t gpon_omci_drops_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct xpon_priv *priv = dev_get_drvdata(dev);
++	struct omci_datapath_stats stats = {};
++
++	airoha_gpon_omci_get_datapath_stats(&priv->omci, &stats);
++	return sysfs_emit(buf,
++			  "policed=%llu filtered=%llu multicast=%llu joins=%llu reports=%llu\n",
++			  stats.policed, stats.filtered, stats.multicast_dropped,
++			  stats.joins_refused, stats.reports_limited);
++}
++static DEVICE_ATTR_RO(gpon_omci_drops);
++
++static struct attribute *gpon_attrs[] = {
+ 	&dev_attr_gpon_bip.attr,
++	&dev_attr_gpon_emergency_stop.attr,
++	&dev_attr_gpon_ploam_rx.attr,
++	&dev_attr_gpon_omci_drops.attr,
+ 	NULL
+ };
+ 
+-static const struct attribute_group gpon_bip_group = {
+-	.attrs = gpon_bip_attrs,
++static const struct attribute_group gpon_group = {
++	.attrs = gpon_attrs,
+ };
+ 
++static void gpon_cb_emergency_changed(void *hw_priv, bool on)
++{
++	char *env[] = {
++		on ? "GPON_EMERGENCY_STOP=1" : "GPON_EMERGENCY_STOP=0", NULL
++	};
++	struct xpon_priv *priv = hw_priv;
++
++	dev_warn(priv->dev, "GPON emergency stop %s\n", on ? "set" : "lifted");
++	/* for the next probe */
++	gpon_emergency_stop = on;
++	kobject_uevent_env(&priv->dev->kobj, KOBJ_CHANGE, env);
++}
++
+ static void gpon_cb_set_ber_interval(void *hw_priv, u32 interval_ms)
+ {
+ 	struct xpon_priv *priv = hw_priv;
+@@ -1696,6 +2069,7 @@ static int gpon_cb_set_omci_gem(void *hw_priv, u16 gem_port_id, bool valid)
+ 	int ret, tcont_ret;
+ 
+ 	if (!valid) {
++		priv->omcc_gem_port_id = U16_MAX;
+ 		gpon_write(priv, GPON_OMCI_ID, 0);
+ 		airoha_gpon_omci_set_channel(&priv->omci, gem_port_id, false);
+ 
+@@ -1726,7 +2100,16 @@ static int gpon_cb_set_omci_gem(void *hw_priv, u16 gem_port_id, bool valid)
+ 		return ret;
+ 	}
+ 
+-	ret = gpon_set_gem_port_hw(priv, gem_port_id, true, false);
++	/*
++	 * Live hardware proof on VNPT Nokia ISAM (v1.0.16): the OLT assigns a
++	 * non-zero OMCC GEM port (e.g. GEM 2) and encrypts downstream OMCI
++	 * frames on it after sending Encrypted_Port-ID (mode=3). Only GEM 0
++	 * must remain unencrypted; honour OLT-announced encryption for any
++	 * non-zero OMCC GEM port.
++	 */
++	ret = gpon_set_gem_port_hw(priv, gem_port_id, true,
++				   gem_port_id && gem_port_id < GPON_MAX_GEM_ID &&
++				   test_bit(gem_port_id, priv->encrypted_gems));
+ 	if (ret) {
+ 		dev_err(priv->dev,
+ 			"failed to configure GPON OMCC GEM port %u: %d\n",
+@@ -1747,10 +2130,11 @@ static int gpon_cb_set_omci_gem(void *hw_priv, u16 gem_port_id, bool valid)
+ 		return -EIO;
+ 	}
+ 
++	priv->omcc_gem_port_id = gem_port_id;
+ 	airoha_gpon_omci_set_channel(&priv->omci, gem_port_id, true);
+-	dev_dbg(priv->dev,
+-		"GPON OMCC datapath enabled: onu-id=%u tcont=0 gem=%u reg=%#08x\n",
+-		onu_id, gem_port_id, reg_val);
++	dev_info(priv->dev,
++		 "GPON OMCC datapath enabled: onu-id=%u tcont=0 gem=%u reg=%#08x\n",
++		 onu_id, gem_port_id, reg_val);
+ 	dev_dbg(priv->dev,
+ 		"GPON OMCC readback: omci=%#010x gem-status=%#010x tcont0-1=%#010x\n",
+ 		gpon_read(priv, GPON_OMCI_ID),
+@@ -1765,32 +2149,31 @@ static void gpon_cb_set_gem_encryption(void *hw_priv, u16 port_id,
+ 					u8 encrypt_mode)
+ {
+ 	struct xpon_priv *priv = hw_priv;
++	bool is_omcc = !port_id || port_id == priv->omcc_gem_port_id;
++	bool want_enc = port_id && encrypt_mode == 3;
+ 	int ret;
+ 
+ 	/*
+-	 * The OMCC is never encrypted in GPON (G.984.3 12.2), but this
+-	 * Nokia/ALCL OLT announces encrypt=3 for GEM 0 as well as for the
+-	 * service ports. Honouring that on GEM 0 decrypts a plaintext OMCC and
+-	 * every OMCI frame fails, so the ONU never answers and the OLT
+-	 * deactivates it. Exempt GEM 0 and take the OLT at its word everywhere
+-	 * else: with the port left in the clear the service ports deliver
+-	 * high-entropy frames with random MACs and nonsense ethertypes, which
+-	 * is ciphertext handed up undecrypted.
++	 * Keep GEM 0 unencrypted, but honour OLT-announced encryption (mode=3)
++	 * on non-zero GEM ports including non-zero OMCC ports (e.g. Nokia ISAM
++	 * GEM 2, which sends AES-encrypted downstream OMCI after mode=3).
+ 	 */
+-	if (port_id && encrypt_mode == 3)
+-		__set_bit(port_id, priv->encrypted_gems);
+-	else
+-		__clear_bit(port_id, priv->encrypted_gems);
+-	ret = gpon_set_gem_port_hw(priv, port_id, true,
+-				   test_bit(port_id, priv->encrypted_gems));
+-	if (ret)
++	ret = gpon_set_gem_port_hw(priv, port_id, true, want_enc);
++	if (ret) {
+ 		dev_err(priv->dev,
+ 			"failed to update GEM port %u encryption: %d\n",
+ 			port_id, ret);
+-	else
+-		dev_info(priv->dev,
+-			 "GPON GEM encryption update: port=%u mode=%u\n",
+-			 port_id, encrypt_mode);
++		return;
++	}
++	if (port_id < GPON_MAX_GEM_ID) {
++		if (want_enc)
++			__set_bit(port_id, priv->encrypted_gems);
++		else
++			__clear_bit(port_id, priv->encrypted_gems);
++	}
++	dev_info(priv->dev,
++		 "GPON GEM encryption update: port=%u mode=%u omcc=%u applied=%u\n",
++		 port_id, encrypt_mode, is_omcc, want_enc);
+ }
+ 
+ static void gpon_cb_set_alloc_id(void *hw_priv, u16 alloc_id, bool allocate)
+@@ -1965,6 +2348,21 @@ int airoha_gpon_omci_hw_set_tcont(void *hw_priv, u16 entity_id,
+ 	return ret;
+ }
+ 
++int airoha_gpon_omci_hw_set_tcont_schedule(void *hw_priv, u16 alloc_id,
++					   const u8 *weights)
++{
++	struct xpon_priv *priv = hw_priv;
++	int channel;
++
++	mutex_lock(&priv->tcont_lock);
++	channel = gpon_find_tcont_alloc_locked(priv, alloc_id);
++	mutex_unlock(&priv->tcont_lock);
++	if (channel < 0)
++		return -ENOENT;
++
++	return airoha_eth_xpon_set_schedule(priv->gdm_dev, channel, weights);
++}
++
+ int airoha_gpon_omci_hw_set_gem_port(void *hw_priv, u16 entity_id,
+ 				     u16 gem_port_id, u16 tcont_entity_id,
+ 				     u8 direction, bool valid, bool encrypted)
+@@ -2157,11 +2555,75 @@ int airoha_gpon_omci_hw_get_telemetry(void *hw_priv,
+ 	if (optical.valid & OPTICAL_FRONTEND_TELEMETRY_F_ALARMS) {
+ 		telemetry->bosa_alarms = optical.alarms;
+ 		telemetry->valid |= OMCI_TELEMETRY_F_BOSA_ALARMS;
++		if (optical.alarms & (OPTICAL_FRONTEND_ALARM_TX_HIGH_POWER |
++				      OPTICAL_FRONTEND_ALARM_TX_HIGH_BIAS)) {
++			dev_crit(priv->dev,
++				 "optical TX alarm 0x%x; asserting TX_DISABLE\n",
++				 optical.alarms);
++			airoha_xpon_tx_enable(priv, false);
++		}
+ 	}
+ 
+ 	return 0;
+ }
+ 
++int airoha_gpon_omci_hw_get_link_counters(void *hw_priv,
++					  struct omci_link_counters *counters)
++{
++	struct airoha_xpon_phy_gpon_counters phy = {};
++	struct xpon_priv *priv = hw_priv;
++	unsigned long flags;
++
++	memset(counters, 0, sizeof(*counters));
++	spin_lock_irqsave(&priv->bip_lock, flags);
++	counters->bip_valid = priv->bip_active && priv->bip_valid;
++	counters->bip_errors = priv->bip_total;
++	spin_unlock_irqrestore(&priv->bip_lock, flags);
++
++	if (!airoha_xpon_phy_get_gpon_counters(priv->phy, &phy)) {
++		counters->fec_codewords = phy.fec_codewords;
++		counters->fec_corrected_bytes = phy.fec_corrected_bytes;
++		counters->fec_corrected_codewords = phy.fec_corrected_codewords;
++		counters->fec_uncorrectable_codewords =
++			phy.fec_uncorrectable_codewords;
++		counters->fec_seconds = phy.fec_seconds;
++		counters->fec_valid = true;
++	}
++
++	return counters->bip_valid || counters->fec_valid ? 0 : -ENODATA;
++}
++
++int airoha_gpon_omci_hw_get_gem_counters(void *hw_priv, u16 gem_port_id,
++					 struct omci_gem_counters *counters)
++{
++	struct xpon_priv *priv = hw_priv;
++	int ret = -ENODATA;
++
++	if (gem_port_id >= GPON_MAX_GEM_ID)
++		return -EINVAL;
++	if (priv->match_data->version != airoha_en7523)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&priv->gem_mib_lock);
++	if (!READ_ONCE(priv->mac_enabled) ||
++	    !test_bit(gem_port_id, priv->valid_gems))
++		goto unlock;
++	ret = gpon_read_gem_mib(priv, gem_port_id, MIB_RX_FRAMES,
++				&counters->rx_frames);
++	if (!ret)
++		ret = gpon_read_gem_mib(priv, gem_port_id, MIB_RX_BYTES,
++					&counters->rx_bytes);
++	if (!ret)
++		ret = gpon_read_gem_mib(priv, gem_port_id, MIB_TX_FRAMES,
++					&counters->tx_frames);
++	if (!ret)
++		ret = gpon_read_gem_mib(priv, gem_port_id, MIB_TX_BYTES,
++					&counters->tx_bytes);
++unlock:
++	mutex_unlock(&priv->gem_mib_lock);
++	return ret;
++}
++
+ /* Forward declaration needed by gpon_disable */
+ static void gpon_disable(struct xpon_priv *priv);
+ 
+@@ -2201,12 +2663,19 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ 				 ret);
+ 	}
+ 
+-	/* Keep the hardware activation state in sync with the PLOAM FSM. */
++	/*
++	 * Keep the hardware activation state in sync with the PLOAM FSM. The
++	 * interrupt handler may have stored an ONU-ID already for a session
++	 * that ends here, so no state without an ONU-ID may leave one behind.
++	 */
++	if (state < GPON_O4_RANGING || state == GPON_O7_EMERGENCY_STOP)
++		gpon_write(priv, GPON_ONU_ID, PLOAM_ONU_UNASSIGNED);
+ 	gpon_write(priv, GPON_ACTIVATION_ST, state & 0x7);
+ 	gpon_bip_set_active(priv, state == GPON_O5_OPERATION);
+-	dev_info(priv->dev, "GPON state -> %s (%u), activation_reg=%#08x\n",
+-		 gpon_state_name(state), state,
+-		 gpon_read(priv, GPON_ACTIVATION_ST));
++	dev_info_ratelimited(priv->dev,
++			     "GPON state -> %s (%u), activation_reg=%#08x\n",
++			     gpon_state_name(state), state,
++			     gpon_read(priv, GPON_ACTIVATION_ST));
+ 	airoha_gpon_omci_set_state(&priv->omci, state);
+ 	if (priv->xpon) {
+ 		enum xpon_registration_state registration;
+@@ -2238,6 +2707,8 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ 	priv->gpon_o5 = state == GPON_O5_OPERATION;
+ 	mutex_unlock(&priv->link_state_lock);
+ 	gpon_refresh_netdev_link(priv, false);
++	optical_frontend_set_in_service(priv->frontend,
++					state == GPON_O5_OPERATION);
+ 
+ 	if (state != GPON_O5_OPERATION)
+ 		timer_delete(&priv->ber_timer);
+@@ -2252,20 +2723,22 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ 					 ret);
+ 		} else if (priv->gpon_o7_tx_off) {
+ 			/*
+-			 * This generation transmits from PHY power-on, and
+-			 * Upstream_Overhead will not release the transmitter
+-			 * that O7 gated: do it on leaving O7.
++			 * Only clear gpon_o7_tx_off once both TX enable and
++			 * frontend rearm succeed so SW state matches HW.
+ 			 */
+ 			ret = airoha_xpon_tx_enable(priv, true);
+ 			if (!ret)
+ 				ret = airoha_xpon_tx_rearm(priv->dev,
+ 							   priv->frontend);
+-			if (ret)
++			if (ret) {
+ 				dev_warn(priv->dev,
+-					 "failed to enable optical transmitter after GPON O7: %d\n",
++					 "failed to enable optical transmitter after GPON O7: %d; keeping O7 TX-off flag\n",
+ 					 ret);
++				airoha_xpon_tx_enable(priv, false);
++			} else {
++				priv->gpon_o7_tx_off = false;
++			}
+ 		}
+-		priv->gpon_o7_tx_off = false;
+ 		/*
+ 		 * Match the stock SDK for this generation: 0x058b is the
+ 		 * reset/O1 value, and activation starts from O2 with the
+@@ -2293,6 +2766,7 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ 	case GPON_O5_OPERATION:
+ 		/* Cancel TO1 and start periodic BER reporting only in O5. */
+ 		cancel_delayed_work(&priv->to1_work);
++		priv->o5_since = jiffies;
+ 		if (priv->ber_interval_ms)
+ 			mod_timer(&priv->ber_timer,
+ 				  jiffies +
+@@ -2317,20 +2791,26 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ 		 * enables the ONU again.
+ 		 */
+ 		ret = airoha_xpon_tx_enable(priv, false);
+-		if (ret)
+-			dev_warn(priv->dev,
+-				 "failed to disable optical transmitter in GPON O7: %d\n",
++		if (ret) {
++			dev_crit(priv->dev,
++				 "failed to confirm TX disable in GPON O7: %d (SW state kept unconfirmed)\n",
+ 				 ret);
+-		priv->gpon_o7_tx_off = true;
+-		/*
+-		 * Drop the ONU-ID, as the TO1 return to O2 does: the next
+-		 * activation gets a new one from the OLT.
+-		 */
+-		gpon_write(priv, GPON_ONU_ID, PLOAM_ONU_UNASSIGNED);
++			priv->gpon_o7_tx_off = false;
++		} else {
++			priv->gpon_o7_tx_off = true;
++		}
+ 		break;
+ 	case GPON_O1_INITIAL:
+ 		cancel_delayed_work(&priv->to1_work);
+ 		cancel_delayed_work(&priv->to2_work);
++		/* O2 keeps the transmitter off; Upstream_Overhead rearms it. */
++		if (priv->match_data->gpon_rearm_tx_on_overhead) {
++			ret = airoha_xpon_tx_enable(priv, false);
++			if (ret)
++				dev_warn(priv->dev,
++					 "failed to disable optical transmitter in GPON O1: %d\n",
++					 ret);
++		}
+ 		break;
+ 	default:
+ 		break;
+@@ -2340,6 +2820,23 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ static void gpon_cb_deactivate(void *hw_priv)
+ {
+ 	struct xpon_priv *priv = hw_priv;
++	unsigned long delay = 0;
++
++	if (ploam_get_state(priv->ploam) == GPON_O5_OPERATION) {
++		if (time_before(jiffies, priv->o5_since +
++				msecs_to_jiffies(GPON_QUICK_DEACT_MS))) {
++			if (++priv->quick_deacts >= 2) {
++				priv->quick_deacts = 0;
++				dev_warn(priv->dev,
++					 "GPON deactivated twice right after O5; holding upstream dark in O7 for %u s\n",
++					 GPON_DEACT_BACKOFF_MS / 1000);
++				ploam_enter_hold_o7(priv->ploam);
++				delay = msecs_to_jiffies(GPON_DEACT_BACKOFF_MS);
++			}
++		} else {
++			priv->quick_deacts = 0;
++		}
++	}
+ 
+ 	/*
+ 	 * The callback runs while the ordered IRQ worker is processing the
+@@ -2348,7 +2845,17 @@ static void gpon_cb_deactivate(void *hw_priv)
+ 	 */
+ 	if (READ_ONCE(priv->started) &&
+ 	    READ_ONCE(priv->optical_active))
+-		mod_delayed_work(priv->fsm_wq, &priv->restart_work, 0);
++		mod_delayed_work(priv->fsm_wq, &priv->restart_work, delay);
++}
++
++/* An unreadable link counts as up, so that it cannot keep the FSM in O1. */
++static bool gpon_phy_link(void *hw_priv)
++{
++	struct xpon_priv *priv = hw_priv;
++	bool ready, los;
++
++	return airoha_xpon_phy_get_link_state(priv->phy, &ready, &los) ||
++	       (ready && !los);
+ }
+ 
+ static const struct ploam_ops gpon_ploam_ops = {
+@@ -2367,12 +2874,24 @@ static const struct ploam_ops gpon_ploam_ops = {
+ 	.set_alloc_id        = gpon_cb_set_alloc_id,
+ 	.state_changed       = gpon_cb_state_changed,
+ 	.deactivate          = gpon_cb_deactivate,
++	.emergency_changed   = gpon_cb_emergency_changed,
++	.link_ready          = gpon_phy_link,
+ };
+ 
+ /* -----------------------------------------------------------------------
+  * Enable / disable
+  * -------------------------------------------------------------------- */
+ 
++/* Called with a spinlock held, possibly from the PHY interrupt. */
++static void gpon_phy_event(void *data, enum airoha_xpon_phy_event event)
++{
++	struct xpon_priv *priv = data;
++
++	if (event == AIROHA_XPON_PHY_EVENT_ROGUE)
++		WRITE_ONCE(priv->phy_rogue, true);
++	mod_delayed_work(priv->fsm_wq, &priv->phy_link_work, 0);
++}
++
+ static int gpon_enable(struct xpon_priv *priv)
+ {
+ 	u32 fifo_depth, irq_mask, known, pending, unknown, wan_conf;
+@@ -2440,30 +2959,47 @@ static int gpon_enable(struct xpon_priv *priv)
+ 	 * BEN remains under control of the digital xPON PHY and gates each
+ 	 * individual GPON burst.
+ 	 */
+-	if (priv->match_data->gpon_rearm_tx_on_overhead) {
+-		ret = airoha_xpon_tx_enable(priv, false);
+-		if (ret)
+-			goto err_stop_phy;
++	{
++		bool sn_ok = false, cal_ok = false;
++		bool tx_allowed = gpon_check_tx_prereqs(priv, &sn_ok, &cal_ok);
+ 
+-		if (priv->match_data->gpon_runtime_tgen) {
+-			/*
+-			 * Run TGEN only on SoCs which explicitly need the late
+-			 * calibration. Keep TX_DISABLE asserted so PRBS never
+-			 * reaches the optical line.
+-			 */
+-			ret = airoha_xpon_tx_timing_calibrate(priv);
++		tx_allowed &= !gpon_listen_only;
++		WRITE_ONCE(priv->gpon_fail_closed, !tx_allowed);
++		if (!tx_allowed) {
++			ret = airoha_xpon_tx_enable(priv, false);
+ 			if (ret)
+ 				goto err_stop_phy;
+-		} else
+-			dev_info(priv->dev,
+-				 "preserving frontend-provisioned GPON TX timing\n");
+-	} else {
+-		ret = airoha_xpon_tx_enable(priv, true);
+-		if (ret)
+-			goto err_stop_phy;
+-		ret = airoha_xpon_tx_rearm(priv->dev, priv->frontend);
+-		if (ret)
+-			goto err_stop_phy;
++			if (gpon_listen_only)
++				dev_info(priv->dev,
++					 "GPON listens only: O7, transmitter off\n");
++			else
++				dev_warn(priv->dev,
++					 "GPON fail-closed in O7 (TX dark): serial_ok=%u bob_cal_ok=%u rogue=%u (provision real GPON SN and valid BoB calibration to enable TX)\n",
++					 sn_ok, cal_ok,
++					 READ_ONCE(priv->phy_rogue));
++		} else if (priv->match_data->gpon_rearm_tx_on_overhead) {
++			ret = airoha_xpon_tx_enable(priv, false);
++			if (ret)
++				goto err_stop_phy;
++
++			if (priv->match_data->gpon_runtime_tgen) {
++				/*
++				 * Run TGEN only on SoCs which explicitly need the late
++				 * calibration. Keep TX_DISABLE asserted so PRBS never
++				 * reaches the optical line.
++				 */
++				ret = airoha_xpon_tx_timing_calibrate(priv);
++				if (ret)
++					goto err_stop_phy;
++			} else
++				dev_info(priv->dev,
++					 "preserving frontend-provisioned GPON TX timing\n");
++		} else {
++			/* Defer TX enable until MAC hardware init and SN regs finish below. */
++			ret = airoha_xpon_tx_enable(priv, false);
++			if (ret)
++				goto err_stop_phy;
++		}
+ 	}
+ 
+ 	ret = gpon_prepare_hardware(priv);
+@@ -2480,6 +3016,21 @@ static int gpon_enable(struct xpon_priv *priv)
+ 	}
+ 
+ 	gpon_set_serial_number_regs(priv);
++
++	if (!READ_ONCE(priv->gpon_fail_closed) &&
++	    !priv->match_data->gpon_rearm_tx_on_overhead) {
++		ret = airoha_xpon_tx_enable(priv, true);
++		if (ret) {
++			gpon_set_fe_datapath(priv, false);
++			goto err_stop_phy;
++		}
++		ret = airoha_xpon_tx_rearm(priv->dev, priv->frontend);
++		if (ret) {
++			airoha_xpon_tx_enable(priv, false);
++			gpon_set_fe_datapath(priv, false);
++			goto err_stop_phy;
++		}
++	}
+ 	gpon_load_aes_shadow(priv, priv->aes_key, 0);
+ 
+ 	/*
+@@ -2505,24 +3056,32 @@ static int gpon_enable(struct xpon_priv *priv)
+ 			gpon_read(priv, GPON_ACTIVATION_ST));
+ 
+ 	/*
+-	 * Enter O2 before unmasking the MAC interrupt source. Any PLOAM queued
+-	 * in hardware is then processed against a fully initialized FSM.
++	 * Enter O2 before unmasking the MAC interrupt source. The first PLOAM
++	 * is then processed against a fully initialized FSM.
+ 	 */
+ 	atomic_set(&priv->pending_irqs, 0);
+ 	gpon_ploam_rx_queue_reset(priv);
+ 	WRITE_ONCE(priv->mac_enabled, true);
+ 
+ 	/*
+-	 * The external TX interlock has already been released by the PHY
+-	 * power-on path.  GPON stays optically quiet in O2 because BEN is
+-	 * generated by the xPON hardware only for valid upstream grants.
++	 * Strict fail-closed gate: if serial or BoB calibration is missing,
++	 * hold the FSM in O7 with upstream TX dark indefinitely (no 60 s escape)
++	 * until runtime provisioning supplies valid identity and restarts GPON.
++	 * Otherwise the activation starts with the light: here when it is there
++	 * already, from the link work when it comes later.
+ 	 */
+-	ploam_start(priv->ploam);
++	if (READ_ONCE(priv->gpon_fail_closed))
++		ploam_enter_hold_o7(priv->ploam);
++	else if (gpon_phy_link(priv))
++		ploam_start(priv->ploam);
+ 	WRITE_ONCE(priv->phy_link_known, false);
++	priv->regwd_since = jiffies;
++	airoha_xpon_phy_set_event_handler(priv->phy, gpon_phy_event, priv);
+ 	mod_delayed_work(priv->fsm_wq, &priv->phy_link_work, 0);
+ 
+ 	/* Vendor gpon_INT_init() clears W1C status before unmasking the MAC. */
+ 	gpon_write(priv, GPON_INT_STATUS, ~0U);
++	gpon_ploam_flush_fifo(priv);
+ 	gpon_write(priv, GPON_INT_ENABLE, irq_mask);
+ 
+ 	dev_dbg(priv->dev,
+@@ -2557,6 +3116,7 @@ static void gpon_disable(struct xpon_priv *priv)
+ 	bool omci_reset = false;
+ 	int ret;
+ 
++
+ 	airoha_xpon_tx_enable(priv, false);
+ 
+ 	if (!mac_enabled && !phy_active)
+@@ -2597,6 +3157,7 @@ static void gpon_disable(struct xpon_priv *priv)
+ 		cancel_delayed_work_sync(&priv->to2_work);
+ 
+ 	timer_delete_sync(&priv->ber_timer);
++	airoha_xpon_phy_set_event_handler(priv->phy, NULL, NULL);
+ 	if (current_work() == &priv->phy_link_work.work)
+ 		cancel_delayed_work(&priv->phy_link_work);
+ 	else
+@@ -2659,6 +3220,8 @@ reset_session:
+ 	priv->omci_operational = false;
+ 	bitmap_zero(priv->service_gems, GPON_MAX_GEM_ID);
+ 	bitmap_zero(priv->encrypted_gems, GPON_MAX_GEM_ID);
++	bitmap_zero(priv->valid_gems, GPON_MAX_GEM_ID);
++	priv->omcc_gem_port_id = U16_MAX;
+ 	mutex_unlock(&priv->link_state_lock);
+ 	gpon_refresh_netdev_link(priv, true);
+ 	dev_info(priv->dev, "GPON MAC stopped, state reset to %s\n",
+@@ -2714,6 +3277,12 @@ static void gpon_handle_irq_status(struct xpon_priv *priv, u32 raw, u32 enabled)
+ 	if (!raw)
+ 		return;
+ 
++	if (raw & INT_FIFO_ERR) {
++		atomic_inc(&priv->diag_fifo_raw);
++		if (!(enabled & INT_FIFO_ERR))
++			atomic_inc(&priv->diag_fifo_masked);
++	}
++
+ 	/* G_INT_STATUS is W1C; acknowledge the complete hardware snapshot. */
+ 	gpon_write(priv, GPON_INT_STATUS, raw);
+ 
+@@ -2751,38 +3320,137 @@ static void airoha_xpon_phy_link_work_fn(struct work_struct *work)
+ 	if (priv->xpon)
+ 		xpon_device_report_optical(priv->xpon, ready, los);
+ 
+-	if (changed)
+-		dev_info(priv->dev,
+-			 "%s digital PHY link %s: ready=%u LOS=%u\n",
+-			 airoha_xpon_mode_name(priv->mode),
+-			 link ? "up" : "down", ready, los);
++	if (changed) {
++		dev_info_ratelimited(priv->dev,
++				     "%s digital PHY link %s: ready=%u LOS=%u\n",
++				     airoha_xpon_mode_name(priv->mode),
++				     link ? "up" : "down", ready, los);
++		if (priv->mode == AIROHA_XPON_MODE_GPON &&
++		    READ_ONCE(priv->mac_enabled))
++			dev_info_ratelimited(priv->dev,
++					     "GPON diag on link %s: gtc_cnt=%#010x act=%#08x int_st=%#08x int_en=%#08x ploam_fifo=%#08x\n",
++					     link ? "up" : "down",
++					     gpon_read(priv, GPON_DBG_RX_GTC_CNT),
++					     gpon_read(priv, GPON_ACTIVATION_ST),
++					     gpon_read(priv, GPON_INT_STATUS),
++					     gpon_read(priv, GPON_INT_ENABLE),
++					     gpon_read(priv, GPON_PLOAMd_FIFO_STS));
++	}
+ 
+ 	/*
+-	 * EN7528 has a standalone XPON_MAC interrupt.  Do not clear anything
+-	 * here: a pending enabled bit that survives until this poll proves that
+-	 * the MAC generated an interrupt condition but the hard IRQ path did
+-	 * not service it.
++	 * EN7528 and EN7523 both have a standalone XPON_MAC interrupt.
++	 * Poll GPON_INT_STATUS here as a safety net and diagnostic: if an
++	 * enabled interrupt bit survives until this poll, log it alongside
++	 * GPON_DBG_RX_GTC_CNT (0x308) and service it so O2->O5 can proceed.
+ 	 */
+ 	if (priv->mode == AIROHA_XPON_MODE_GPON && priv->irq >= 0 &&
+ 	    READ_ONCE(priv->mac_enabled) &&
+-	    priv->match_data->version == econet_en7528) {
++	    (priv->match_data->version == econet_en7528 ||
++	     priv->match_data->version == airoha_en7523)) {
+ 		mac_status = gpon_read(priv, GPON_INT_STATUS);
+ 		mac_enable = gpon_read(priv, GPON_INT_ENABLE);
+ 		mac_active = mac_status & mac_enable;
+-		if (mac_active)
++		if (mac_active) {
++			dev_info_ratelimited(priv->dev,
++					     "EN7523/28 IRQ poll fallback: active=%#08x raw=%#08x en=%#08x gtc_cnt=%#010x\n",
++					     mac_active, mac_status, mac_enable,
++					     gpon_read(priv, GPON_DBG_RX_GTC_CNT));
+ 			gpon_handle_irq_status(priv, mac_status, mac_enable);
++		}
+ 	}
+ 
+ 	if (link && priv->mode == AIROHA_XPON_MODE_GPON &&
+ 	    ploam_get_state(priv->ploam) == GPON_O5_OPERATION)
+ 		gpon_bip_poll(priv);
+ 
+-	if (!link && priv->mode == AIROHA_XPON_MODE_GPON &&
+-	    ploam_get_state(priv->ploam) == GPON_O5_OPERATION) {
+-		dev_warn(priv->dev,
+-			 "GPON synchronization lost in O5, stopping upstream PLOAM\n");
+-		timer_delete(&priv->ber_timer);
+-		ploam_notify_los(priv->ploam);
++	if (priv->mode == AIROHA_XPON_MODE_GPON &&
++	    READ_ONCE(priv->mac_enabled)) {
++		enum gpon_state st = ploam_get_state(priv->ploam);
++
++		if (READ_ONCE(priv->phy_rogue) &&
++		    st != GPON_O7_EMERGENCY_STOP) {
++			WRITE_ONCE(priv->gpon_fail_closed, true);
++			dev_crit(priv->dev,
++				 "GPON held in O7: the transmitter sent light outside a burst\n");
++			ploam_enter_hold_o7(priv->ploam);
++			st = GPON_O7_EMERGENCY_STOP;
++		}
++		if (!link && st == GPON_O5_OPERATION) {
++			dev_warn(priv->dev,
++				 "GPON synchronization lost in O5, stopping upstream PLOAM\n");
++			timer_delete(&priv->ber_timer);
++		}
++		if (!link)
++			ploam_notify_los(priv->ploam);
++		else
++			ploam_notify_link(priv->ploam);
++	}
++
++	/*
++	 * Registration watchdog (AlphaWRT 0021): if optical signal is present
++	 * but GPON fails to reach O5 within regwd_limit_ms (120 s -> 960 s),
++	 * trigger a full MAC+PHY restart. Never fires in fail-closed O7 or
++	 * OLT emergency stop.
++	 */
++	if (priv->mode == AIROHA_XPON_MODE_GPON && priv->ploam &&
++	    READ_ONCE(priv->mac_enabled)) {
++		enum gpon_state st = ploam_get_state(priv->ploam);
++
++		if (!priv->regwd_limit_ms)
++			priv->regwd_limit_ms = GPON_REGWD_MIN_MS;
++
++		if (st == GPON_O5_OPERATION) {
++			priv->regwd_since = jiffies;
++			priv->regwd_limit_ms = GPON_REGWD_MIN_MS;
++		} else if (!link || st == GPON_O7_EMERGENCY_STOP ||
++			   READ_ONCE(priv->gpon_fail_closed)) {
++			priv->regwd_since = jiffies;
++		} else {
++			if (time_after_eq(jiffies, priv->regwd_since +
++					  msecs_to_jiffies(priv->regwd_limit_ms))) {
++				dev_warn(priv->dev,
++					 "GPON optical signal present but stuck in %s for %u s; restarting PON (restart #%u)\n",
++					 gpon_state_name(st),
++					 priv->regwd_limit_ms / 1000,
++					 priv->regwd_restarts + 1);
++				priv->regwd_since = jiffies;
++				priv->regwd_limit_ms = min(priv->regwd_limit_ms * 2,
++							   (unsigned int)GPON_REGWD_MAX_MS);
++				priv->regwd_restarts++;
++				/*
++				 * GPON-03 (R10): don't fight a latched optical TX
++				 * fault. If the frontend has latched tx_fault (EN7571
++				 * rogue / alarm / I2C lockout), a PON restart cannot
++				 * clear it and would only churn; it needs an explicit
++				 * rearm. Skip the restart while the fault is latched.
++				 */
++				{
++					struct optical_frontend_state fe = {};
++					bool skip_restart = false;
++
++					if (priv->frontend) {
++						int gret = optical_frontend_get_state(priv->frontend, &fe);
++
++						/*
++						 * R10-02: fail closed. A latched tx_fault OR an
++						 * unreadable frontend state means a PON restart
++						 * would churn against an unresolved optical fault.
++						 */
++						skip_restart = gret || fe.tx_fault;
++						if (skip_restart)
++							dev_crit(priv->dev,
++								 "GPON watchdog: optical TX fault latched or unreadable (ret=%d fault=%u); not restarting until rearm\n",
++								 gret, fe.tx_fault);
++					}
++
++					if (!skip_restart &&
++					    READ_ONCE(priv->started) &&
++					    READ_ONCE(priv->optical_active))
++						mod_delayed_work(priv->fsm_wq,
++								 &priv->restart_work, 0);
++				}
++			}
++		}
+ 	}
+ 
+ rearm:
+@@ -2819,7 +3487,6 @@ static void gpon_to1_work_fn(struct work_struct *work)
+ 		dev_warn(priv->dev,
+ 			 "GPON TO1 expired in O%d (%u/%u), returning to O2\n",
+ 			 (int)st, priv->to1_failures, GPON_TO1_MAX_RETRIES);
+-		gpon_write(priv, GPON_ONU_ID, PLOAM_ONU_UNASSIGNED);
+ 		ploam_reset(priv->ploam);
+ 		ploam_start(priv->ploam);
+ 		return;
+@@ -2865,7 +3532,7 @@ static void gpon_to2_work_fn(struct work_struct *work)
+ 		 * the fibre is back.  An optical frontend has no such
+ 		 * notification, and gpon_disable() powered the PHY off, so
+ 		 * nothing would ever notice the light returning.  Restart once:
+-		 * the MAC then waits in O2 with the PHY powered and resumes
++		 * the MAC then waits in O1 with the PHY powered and resumes
+ 		 * when the fibre comes back.
+ 		 */
+ 		if (!priv->sfp_bus && READ_ONCE(priv->started) &&
+@@ -2942,9 +3609,9 @@ static void gpon_restart_work_fn(struct work_struct *work)
+ 			stopped = true;
+ 		}
+ 		gpon_apply_runtime_identity(priv, &identity);
+-	} else if (ploam_get_state(priv->ploam) != GPON_O1_INITIAL) {
+-		dev_warn(priv->dev,
+-			 "restarting GPON after Deactivate_ONU-ID from the OLT\n");
++	} else if (READ_ONCE(priv->mac_enabled)) {
++		dev_warn(priv->dev, "restarting GPON from %s\n",
++			 gpon_state_name(ploam_get_state(priv->ploam)));
+ 		gpon_disable(priv);
+ 		stopped = true;
+ 	}
+@@ -3002,7 +3669,8 @@ void airoha_gpon_omci_hw_stop(void *hw_priv)
+ 		return;
+ 
+ 	WRITE_ONCE(priv->started, false);
+-	cancel_delayed_work_sync(&priv->restart_work);
++	if (current_work() != &priv->restart_work.work)
++		cancel_delayed_work_sync(&priv->restart_work);
+ 	if (priv->sfp_bus && READ_ONCE(priv->optical_active)) {
+ 		sfp_upstream_stop(priv->sfp_bus);
+ 	} else {
+@@ -3057,25 +3725,25 @@ static void gpon_irq_work_fn(struct work_struct *work)
+ 		gpon_process_ploam_queue(priv);
+ 
+ 		/*
+-		 * Keep the serial-number diagnostics compact: one line only when
+-		 * the MAC receives a serial grant, sends Serial_Number_ONU, or
+-		 * crosses the serial-request threshold.
++		 * An OLT asks for serial numbers all the time. Report now and
++		 * then, and only while this ONU waits to be found; the serial
++		 * number itself stays out of the log.
+ 		 */
+ 		if (active & (INT_SN_REQ_RECV | INT_SN_ONU_SEND_O3 |
+-			      INT_SN_REQ_CRS)) {
++			      INT_SN_REQ_CRS) &&
++		    ploam_get_state(priv->ploam) == GPON_O3_SERIAL_NUMBER &&
++		    __ratelimit(&priv->sn_diag_rs)) {
+ 			sn_cfg = gpon_read(priv, GPON_SN_MSG_CFG);
+ 			phy_ret = airoha_xpon_phy_get_gpon_tx_counters(
+ 				priv->phy, &phy_tx_frames, &phy_tx_bursts);
+-			dev_dbg(priv->dev,
+-				"GPON SN event: irq=%#08x cfg=%#010x threshold=%lu tx_power=%lu random_delay=%lu rsp=%#06x act=%u serial=%#010x/%#010x guard=%#010x type12=%#010x type3=%#010x pre_delay=%#010x dbg_dly=%#010x tx_sync=%#010x phy_tx=%#010x/%#010x phy_ret=%d\n",
++			dev_info(priv->dev,
++				"GPON SN event: irq=%#08x cfg=%#010x threshold=%lu tx_power=%lu random_delay=%lu rsp=%#06x act=%u guard=%#010x type12=%#010x type3=%#010x pre_delay=%#010x dbg_dly=%#010x tx_sync=%#010x phy_tx=%#010x/%#010x phy_ret=%d\n",
+ 				 active, sn_cfg,
+ 				 FIELD_GET(SN_MSG_CFG_SN_REQ_THR_MASK, sn_cfg),
+ 				 FIELD_GET(SN_MSG_CFG_TX_POWER_MODE_MASK, sn_cfg),
+ 				 FIELD_GET(SN_MSG_CFG_RANDOM_DELAY_MASK, sn_cfg),
+ 				 gpon_read(priv, GPON_RSP_TIME),
+ 				 gpon_read(priv, GPON_ACTIVATION_ST) & 0x7,
+-				 gpon_read(priv, GPON_VENDOR_ID),
+-				 gpon_read(priv, GPON_VS_SN),
+ 				 gpon_read(priv, GPON_PLOu_GUARD_BIT),
+ 				 gpon_read(priv, GPON_PLOu_PRMBL_TYPE1_2),
+ 				 gpon_read(priv, GPON_PLOu_PRMBL_TYPE3),
+@@ -3083,6 +3751,18 @@ static void gpon_irq_work_fn(struct work_struct *work)
+ 				 gpon_read(priv, GPON_DBG_DLY),
+ 				 gpon_read(priv, GPON_DBG_TX_SYNC_OFFSET),
+ 				 phy_tx_frames, phy_tx_bursts, phy_ret);
++			dev_info(priv->dev,
++				"GPON O3 diag: assign=%d bcast=%d o3=%d match=%d fast=%u range_seen=%d rx_ploam=%u dropped=%u fifo_raw=%d fifo_masked=%d\n",
++				atomic_read(&priv->diag_assign_seen),
++				atomic_read(&priv->diag_assign_bcast),
++				atomic_read(&priv->diag_assign_o3),
++				atomic_read(&priv->diag_assign_match),
++				READ_ONCE(priv->assign_onu_fastpath),
++				atomic_read(&priv->diag_range_seen),
++				READ_ONCE(priv->ploam_rx_messages),
++				READ_ONCE(priv->ploam_rx_drops),
++				atomic_read(&priv->diag_fifo_raw),
++				atomic_read(&priv->diag_fifo_masked));
+ 		}
+ 
+ 		if (active & INT_DYING_GASP) {
+@@ -3125,6 +3805,8 @@ static irqreturn_t gpon_isr(int irq, void *data)
+ 	u32 enabled, raw;
+ 
+ 	raw = gpon_read(priv, GPON_INT_STATUS);
++	dev_dbg(priv->dev, "GPON interrupt: raw=%#x mac_enabled=%u\n",
++			     raw, READ_ONCE(priv->mac_enabled));
+ 	if (!raw)
+ 		return IRQ_NONE;
+ 
+@@ -3141,11 +3823,13 @@ static irqreturn_t gpon_dying_gasp_isr(int irq, void *data)
+ 	/*
+ 	 * Acknowledge the event in the SCU, as the vendor driver does, also
+ 	 * when it is ignored: a supply dip the board rides out would leave it
+-	 * latched otherwise.
++	 * latched otherwise. A 1 clears the bit, so write it although it
++	 * already reads as 1.
+ 	 */
+ 	if (priv->match_data->scu_dying_gasp_status)
+-		regmap_set_bits(priv->scu, XPON_SCU_DYING_GASP,
+-				XPON_SCU_DYING_GASP_STATUS);
++		regmap_write_bits(priv->scu, XPON_SCU_DYING_GASP,
++				  XPON_SCU_DYING_GASP_STATUS,
++				  XPON_SCU_DYING_GASP_STATUS);
+ 
+ 	if (!READ_ONCE(priv->mac_enabled))
+ 		return IRQ_HANDLED;
+@@ -4180,16 +4864,21 @@ static int airoha_xpon_init_gpon(struct platform_device *pdev,
+ 	if (!priv->fsm_wq)
+ 		return -ENOMEM;
+ 
++	spin_lock_init(&priv->ploam_rx_lock);
+ 	mutex_init(&priv->tcont_lock);
+ 	mutex_init(&priv->omci_profile_lock);
+ 	mutex_init(&priv->omci_config_lock);
+ 	mutex_init(&priv->link_state_lock);
+ 	bitmap_zero(priv->service_gems, GPON_MAX_GEM_ID);
+ 	bitmap_zero(priv->encrypted_gems, GPON_MAX_GEM_ID);
++	bitmap_zero(priv->valid_gems, GPON_MAX_GEM_ID);
++	priv->omcc_gem_port_id = U16_MAX;
+ 	memset(priv->tcont_alloc_id, 0xff, sizeof(priv->tcont_alloc_id));
+ 	memset(priv->tcont_entity_id, 0xff, sizeof(priv->tcont_entity_id));
+ 
+ 	INIT_WORK(&priv->irq_work, gpon_irq_work_fn);
++	ratelimit_state_init(&priv->sn_diag_rs, 30 * HZ, 1);
++	ratelimit_set_flags(&priv->sn_diag_rs, RATELIMIT_MSG_ON_RELEASE);
+ 	INIT_DELAYED_WORK(&priv->to1_work, gpon_to1_work_fn);
+ 	INIT_DELAYED_WORK(&priv->to2_work, gpon_to2_work_fn);
+ 	INIT_DELAYED_WORK(&priv->restart_work, gpon_restart_work_fn);
+@@ -4211,7 +4900,9 @@ static int airoha_xpon_init_gpon(struct platform_device *pdev,
+ 		goto err_destroy_fsm_wq;
+ 
+ 	priv->ber_interval_ms = 1000;
++	spin_lock_init(&priv->ploam_tx_lock);
+ 	spin_lock_init(&priv->bip_lock);
++	mutex_init(&priv->gem_mib_lock);
+ 	timer_setup(&priv->ber_timer, gpon_ber_timer_fn, 0);
+ 
+ 	priv->ploam = ploam_alloc(&gpon_ploam_ops, priv, priv->hw_sn,
+@@ -4220,6 +4911,7 @@ static int airoha_xpon_init_gpon(struct platform_device *pdev,
+ 		ret = -ENOMEM;
+ 		goto err_destroy_fsm_wq;
+ 	}
++	ploam_set_emergency(priv->ploam, gpon_emergency_stop);
+ 
+ 	return 0;
+ 
+@@ -4280,6 +4972,8 @@ static int airoha_xpon_register_gpon_omci(struct xpon_priv *priv)
+ 	int ret;
+ 
+ 	priv->omci_handler.rx = airoha_gpon_omci_receive;
++	priv->omci_handler.classify = airoha_gpon_omci_classify;
++	priv->omci_handler.forward = airoha_gpon_omci_forward;
+ 	priv->omci_handler.priv = &priv->omci;
+ 
+ 	dev_info(priv->dev, "EN7528 test: registering xPON OAM handler\n");
+@@ -4532,9 +5226,9 @@ static int airoha_xpon_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, priv);
+ 	if (airoha_xpon_is_gpon(priv)) {
+-		ret = devm_device_add_group(dev, &gpon_bip_group);
++		ret = devm_device_add_group(dev, &gpon_group);
+ 		if (ret)
+-			dev_warn(dev, "failed to add the BIP sysfs group: %d\n",
++			dev_warn(dev, "failed to add the GPON sysfs group: %d\n",
+ 				 ret);
+ 	}
+ 	if (airoha_xpon_is_gpon(priv))
+@@ -4637,6 +5331,9 @@ static const struct airoha_xpon_match_data en7523_xpon_data = {
+ 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_EN7523,
+ 	.en7523_gpon_defaults = true,
+ 	.gpon_reset_on_start = true,
++	.gpon_rearm_tx_on_overhead = true,
++	.gpon_has_mpi = true,
++	.scu_dying_gasp_status = true,
+ };
+ 
+ static const struct airoha_xpon_match_data en751221_xpon_data = {
+@@ -4685,9 +5382,19 @@ static const struct of_device_id airoha_xpon_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, airoha_xpon_of_match);
+ 
++static void airoha_xpon_shutdown(struct platform_device *pdev)
++{
++	struct xpon_priv *priv = platform_get_drvdata(pdev);
++
++	if (!priv)
++		return;
++	airoha_xpon_tx_enable(priv, false);
++}
++
+ static struct platform_driver airoha_xpon_driver = {
+ 	.probe = airoha_xpon_probe,
+ 	.remove = airoha_xpon_remove,
++	.shutdown = airoha_xpon_shutdown,
+ 	.driver = {
+ 		.name = "airoha-xpon",
+ 		.of_match_table = airoha_xpon_of_match,
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.h b/drivers/net/ethernet/airoha/airoha_xpon.h
+index 80485d4..a8a1788 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -24,6 +24,27 @@
+ #define EPON_REG_OFFSET			0x00006000
+ 
+ #define XPON_SCU_WAN_CONF		0x070
++
++/*
++ * EN7523 SCU register layout (0x1fb00000, verified against stock vGP-42X6V1
++ * kernel 4.4.115 GET_SCU_RST_RG / GET_SCU_RSTCTRL1 / GET_SSR3):
++ *   0x830 (RST_CTRL2): bit 0 = XPON_PHY_RST, bit 7 = XSI_MAC_RST, bit 8 = XSI_PHY_RST
++ *   0x834 (RST_CTRL1): bit 31 = XPON_MAC_RST
++ *   0x094 (SSR3):      bits [14:13] = PON_MODE (0x0 = GPON/xPON, 0x2 = SGMII Active Eth)
++ *
++ * IMPORTANT: Do NOT set SSR3[14:13] = 0x2 (PON_SGMII) in GPON mode -- that
++ * switches the PON SerDes MUX away from the GPON MAC (0x1fb64000) to the
++ * Active Ethernet SGMII/HSGMII PCS. And do NOT pulse RST_CTRL2 bit 0
++ * (XPON_PHY_RST) here because gpon_prepare_hardware() runs AFTER
++ * airoha_xpon_phy_start(), so asserting bit 0 wipes the PON PHY/PMA init.
++ */
++#define EN7523_SCU_RST_CFG		0x830
++#define EN7523_SCU_RST_CFG_XSI_MASK	(BIT(7) | BIT(8))
++#define EN7523_SCU_RST_CFG1		0x834
++#define EN7523_SCU_RST_CFG1_XPON_MAC	BIT(31)
++#define EN7523_SCU_SSR3			0x094
++#define EN7523_SCU_SSR3_PON_MODE	GENMASK(14, 13)
++#define EN7523_SCU_SSR3_PON_GPON	(0x0 << 13)
+ #define EN7523_SCU_WAN_MODE_MASK	GENMASK(7, 0)
+ #define EN7528_SCU_WAN_MODE_MASK	GENMASK(2, 0)
+ #define EN751221_SCU_WAN_MODE_MASK	GENMASK(2, 0)
+@@ -111,6 +132,21 @@ struct airoha_xpon_match_data {
+ #define GPON_MIB_RDATA_L32	0x124
+ #define GPON_MIB_RDATA_H32	0x128
+ #define GPON_MIB_TBL_INIT	0x134
++/* Where the counters of each group of 16 GEM port IDs start */
++#define GPON_MIB_IDX_CTRL	0x140
++#define GPON_MIB_IDX_STS	0x144
++#define MIB_CMD_DONE		BIT(30)
++#define MIB_TYPE_MASK		GENMASK(18, 16)
++#define MIB_RX_FRAMES		0
++#define MIB_RX_BYTES		1
++#define MIB_TX_FRAMES		2
++#define MIB_TX_BYTES		3
++#define MIB_GEM_ID_MASK		GENMASK(11, 0)
++#define MIB_IDX_WRITE		BIT(31)
++#define MIB_IDX_GROUP_MASK	GENMASK(23, 16)
++#define MIB_IDX_START_MASK	GENMASK(8, 0)
++#define MIB_IDX_DONE		BIT(31)
++#define MIB_GEMS_PER_GROUP	16
+ /* GPON/PSE memory-bus interface control */
+ #define GPON_MBI_MPI_STOP	0x160
+ /* EN7523 GPON debug and timing registers */
+@@ -137,7 +173,9 @@ struct airoha_xpon_match_data {
+ #define GPON_DBG_TX_SYNC_OFFSET	0x35C
+ /* Power management (always-on domain) */
+ #define GPON_SLEEP_GLB_CFG	0x3A4
++#define GPON_SLEEP_GLB_CFG_CNT_EN	BIT(30)
+ #define GPON_SLEEP_CNT		0x3A8
++#define GPON_SLEEP_CNT_DEFAULT	0xffffffffU
+ 
+ /* -----------------------------------------------------------------------
+  * Register bit definitions
+@@ -322,6 +360,10 @@ struct airoha_xpon_match_data {
+ #define GPON_TO2_MS		100
+ /* Restart delay after an OLT Deactivate_ONU-ID request. */
+ #define GPON_DEACTIVATE_RESTART_MS	500
++#define GPON_QUICK_DEACT_MS		60000
++#define GPON_DEACT_BACKOFF_MS		60000
++#define GPON_REGWD_MIN_MS		120000
++#define GPON_REGWD_MAX_MS		960000
+ /* Coalesce a net/omci apply batch into one complete MAC/PHY restart. */
+ #define GPON_CONFIG_RESTART_DEBOUNCE_MS	250
+ #define XPON_LINK_POLL_MS		250
+@@ -348,6 +390,8 @@ struct airoha_xpon_match_data {
+  */
+ #define GPON_PHY_GUARD_BIT_NUM	20
+ #define GPON_PHY_GUARD_BIT_NUM_EN751221	24
++/* Guard time, preambles and delimiter of a burst, in bytes */
++#define GPON_OVERHEAD_MAX		128
+ 
+ 
+ #define EPON_MAX_LLID		8
+@@ -388,6 +432,15 @@ struct xpon_priv {
+ 	bool			mac_enabled;
+ 	/* O7 gated a transmitter that O2 does not gate again */
+ 	bool			gpon_o7_tx_off;
++	/* Fail-closed O7 hold: waiting for valid serial + BoB calibration */
++	bool			gpon_fail_closed;
++	/* The PHY saw light outside a burst and keeps the transmitter off */
++	bool			phy_rogue;
++	unsigned long		o5_since;
++	u8			quick_deacts;
++	unsigned long		regwd_since;
++	unsigned int		regwd_limit_ms;
++	u32			regwd_restarts;
+ 	bool			phy_link_known;
+ 	bool			phy_link_up;
+ 	struct xpon_device	*xpon;
+@@ -436,11 +489,25 @@ struct xpon_priv {
+ 	u16			ploam_rx_tail;
+ 	u32			ploam_rx_drops;
+ 	u32			ploam_rx_messages;
++	u32			ploam_rx_types;
+ 	u32			assign_onu_fastpath;
++	/* Cumulative O3/O4 & FIFO diagnostic counters (read-only telemetry). */
++	atomic_t		diag_assign_seen;
++	atomic_t		diag_assign_bcast;
++	atomic_t		diag_assign_o3;
++	atomic_t		diag_assign_match;
++	atomic_t		diag_range_seen;
++	atomic_t		diag_fifo_raw;
++	atomic_t		diag_fifo_masked;
+ 
+ 	/* BER measurement timer */
+ 	struct timer_list	ber_timer;
+ 	u32			ber_interval_ms;
++	/* Serializes 3-word upstream PLOAM TX FIFO writes (timer vs FSM). */
++	spinlock_t		ploam_tx_lock;
++	/* Keeps the words of a downstream PLOAM together (interrupt vs poll). */
++	spinlock_t		ploam_rx_lock;
++	struct ratelimit_state	sn_diag_rs;
+ 	/* BIP errors, from the PHY read-and-clear counter, for REI and sysfs */
+ 	spinlock_t		bip_lock;
+ 	bool			bip_active;
+@@ -470,12 +537,20 @@ struct xpon_priv {
+ 	DECLARE_BITMAP(service_gems, GPON_MAX_GEM_ID);
+ 	/* GEM ports the OLT made encrypted with Encrypted_Port-ID (PLOAM) */
+ 	DECLARE_BITMAP(encrypted_gems, GPON_MAX_GEM_ID);
++	/* Serializes the counters per GEM port and the index they need. */
++	struct mutex gem_mib_lock;
++	DECLARE_BITMAP(valid_gems, GPON_MAX_GEM_ID);
++	/* Active OMCC GEM port ID, or U16_MAX when unconfigured. */
++	u16			omcc_gem_port_id;
+ 	bool			gpon_o5;
+ 	bool			omci_operational;
+ 	bool			netdev_link;
+ 	u16			tcont_alloc_id[GPON_MAX_TCONT];
+ 	u16			tcont_entity_id[GPON_MAX_TCONT];
+ 
++	/* Guard time and the type 1 and 2 preambles of this OLT, in bits */
++	u16			overhead_bits;
++
+ 	/* EqD state for O5 incremental adjustment */
+ 	u32			byte_delay;
+ 	u32			bit_delay;
