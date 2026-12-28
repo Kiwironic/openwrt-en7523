@@ -304,7 +304,7 @@ This port builds on prior community work:
 
 - **[openwrt/openwrt#20104](https://github.com/openwrt/openwrt/pull/20104)**
   by Sirherobrine23 - EN7523 Ethernet/QDMA/PPE + MT7530 DSA. The 930-42
-  through 930-52 patches are a subset of this PR.
+  through 930-51 patches are a subset of this PR.
 - **[Sirherobrine23/airoha_kernel](https://github.com/Sirherobrine23/airoha_kernel)**
   - NPU driver and related patches.
 - **[merbanan/airoha_ml](https://github.com/merbanan/airoha_ml)** - Frame
