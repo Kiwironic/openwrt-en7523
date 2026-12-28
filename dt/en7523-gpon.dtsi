@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * GPON blocks of the EN7523, the same on every board. Include it at the end of
+ * the board file, after the "eth" node. Everything is disabled: including it
+ * changes nothing.
+ *
+ * Only the board file can know, so it is not here:
+ *   &xpon_phy  tx-disable-gpios (the driver refuses to start without it),
+ *              airoha,pma-ncpo if the vendor firmware programs the oscillators,
+ *              pinctrl for the PON pads
+ *   &i2c0      the optical front end and where its laser calibration is stored
+ *   &xpon      optical-frontends, optical-frontend-names = "pon", and the
+ *              nvmem cell "gpon-serial-number"
+ *
+ * From the vGP-42X6V1 port, https://github.com/realldz/econet-42x6-openwrt
+ */
+
+&eth {
+	gdm2: ethernet@2 {
+		compatible = "airoha,eth-mac";
+		reg = <2>;
+		phy-mode = "internal";		/* the xPON PHY owns the serdes */
+		airoha,xpon-managed;
+		status = "disabled";
+	};
+};
+
+/ {
+	i2cclock: i2cclock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <20000000>;
+	};
+
+	i2c0: i2c@1fbf8000 {
+		compatible = "airoha,en7523-i2c";
+		reg = <0x1fbf8000 0x100>;
+		clocks = <&i2cclock>;
+		clock-frequency = <100000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	/*
+	 * The "scu" node has two windows and a syscon covers only the first.
+	 * The PON drivers need the second.
+	 */
+	scu_reg: syscon@1fb00000 {
+		compatible = "airoha,en7523-scu-regs", "syscon";
+		reg = <0x1fb00000 0x1000>;
+	};
+
+	xpon_phy: phy@1faf0000 {
+		compatible = "airoha,en7523-xpon-phy";
+		reg = <0x1faf0000 0x5000>;
+		resets = <&scu EN7523_XPON_PHY_RST>;
+		reset-names = "phy";
+		airoha,scu = <&scu_reg>;
+		airoha,chip-scu = <&scu>;
+		interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
+		#phy-cells = <0>;
+		status = "disabled";
+	};
+
+	xpon: xmac@1fb60000 {
+		compatible = "airoha,en7523-xpon";
+		reg = <0x1fb60000 0x10000>;
+		reg-names = "mac";
+		interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "mac", "dying-gasp";
+		resets = <&scu EN7523_XPON_MAC_RST>;
+		reset-names = "mac";
+		phys = <&xpon_phy>;
+		phy-names = "xpon";
+		airoha,scu = <&scu_reg>;
+		ethernet = <&gdm2>;
+		status = "disabled";
+	};
+};

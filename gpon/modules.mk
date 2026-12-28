@@ -58,3 +58,13 @@ define KernelPackage/xpon-oam
 endef
 
 $(eval $(call KernelPackage,xpon-oam))
+
+define KernelPackage/airoha-xpon
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=Airoha EN7523 GPON MAC
+  DEPENDS:=+kmod-xpon +kmod-xpon-omci +kmod-xpon-oam +kmod-phy-airoha-xpon +kmod-optical-frontend
+  KCONFIG:=CONFIG_AIROHA_XPON_V1
+  FILES:=$(LINUX_DIR)/drivers/net/ethernet/airoha/airoha-xpon.ko
+endef
+
+$(eval $(call KernelPackage,airoha-xpon))
