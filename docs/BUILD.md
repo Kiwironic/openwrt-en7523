@@ -74,6 +74,7 @@ This includes:
 - `930-*.patch` — EN7523 Ethernet/DSA/PCS patch set (11 patches)
 - `950-*.patch` — Econet NPU driver
 - `960-*.patch` — PCI quirk for root port BAR 0
+- `970-*.patch` — clock, pinctrl and I2C changes that GPON will need
 
 ### 3b. mt76 LED Patches
 
