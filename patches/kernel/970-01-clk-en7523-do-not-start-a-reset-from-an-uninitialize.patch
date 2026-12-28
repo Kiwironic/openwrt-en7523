@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:05:38 +0700
+Subject: [PATCH] clk: en7523: do not start a reset from an uninitialized value
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+en7523_reset_update() ORs the wanted bit into a variable that was never set.
+Whether a deassert clears the bit is left to the compiler; a block kept in
+reset hangs the bus on the first access. Seen on a vGP-42X6V1 with an earlier
+kernel.
+
+Found and first fixed by the vGP-42X6V1 port,
+https://github.com/realldz/econet-42x6-openwrt (610-42x6). OpenWrt replaced
+the function in December 2026, a tree from after that does not need this.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/clk/clk-en7523.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/clk/clk-en7523.c b/drivers/clk/clk-en7523.c
+index ac8b4db..b224be6 100644
+--- a/drivers/clk/clk-en7523.c
++++ b/drivers/clk/clk-en7523.c
+@@ -1029,7 +1029,7 @@ static int en7523_reset_update(struct reset_controller_dev *rcdev,
+ {
+ 	struct en_rst_data *rst_data = container_of(rcdev, struct en_rst_data, rcdev);
+ 	u32 addr = rst_data->bank_ofs[id / RST_NR_PER_BANK];
+-	u32 val;
++	u32 val = 0;
+ 
+ 	/* For PCIC reset logic is inverted, 0:assert 1:deassert*/
+ 	if (addr == REG_NP_SCU_PCIC)

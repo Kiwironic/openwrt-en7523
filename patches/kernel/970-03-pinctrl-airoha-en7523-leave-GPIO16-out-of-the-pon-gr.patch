@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:05:38 +0700
+Subject: [PATCH] pinctrl: airoha: en7523: leave GPIO16 out of the "pon" group
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+GPIO16 (pin 28) is the TX_DISABLE line of the optical front end on the boards
+known so far (vGP-42X6V1, GW040-NS). The PHY driver requests it as a GPIO,
+which fails while the group holds the pin. No effect on a board that does not
+use the group.
+
+From https://github.com/realldz/econet-42x6-openwrt (202-29), as 930-264 of
+https://github.com/Sirherobrine23/airoha_kernel does it.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/pinctrl/airoha/pinctrl-en7523.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/pinctrl/airoha/pinctrl-en7523.c b/drivers/pinctrl/airoha/pinctrl-en7523.c
+index 9e9018a..3a1803b 100644
+--- a/drivers/pinctrl/airoha/pinctrl-en7523.c
++++ b/drivers/pinctrl/airoha/pinctrl-en7523.c
+@@ -330,7 +330,7 @@ static struct pinctrl_pin_desc pinctrl_pins[] = {
+ 	PINCTRL_PIN(41, "pcie_reset1"),
+ };
+ 
+-static const int pon_pins[] = { 28, 29, 30, 31, 32, 33 };
++static const int pon_pins[] = { 29, 30, 31, 32, 33 };
+ static const int pon_tod_1pps_pins[] = { 21 };
+ static const int gsw_tod_1pps_pins[] = { 21 };
+ static const int sipo_pins[] = { 13, 38 };

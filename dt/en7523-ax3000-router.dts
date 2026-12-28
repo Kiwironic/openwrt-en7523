@@ -46,7 +46,7 @@
 	npu: npu@1e800000 {
 		compatible = "econet,ecnt-npu";
 		reg = <0x1e800000 0x60000>, <0x1e900000 0x313000>;
-		memory-region = <&npu_binary>;
+		memory-region = <&{/reserved-memory/npu_binary@84000000}>;
 		clocks = <&scu EN7523_CLK_NPU>;
 		clock-names = "npu";
 		resets = <&scu EN7523_NPU_RST>;
