@@ -63,8 +63,8 @@ Then load each chunk sequentially. The load address is `0x8a000000 + chunk_index
 
 ```
 tftpboot 0x8a000000 chunk000
-tftpboot 0x8a000080 chunk001
-tftpboot 0x8a000100 chunk002
+tftpboot 0x8a008000 chunk001
+tftpboot 0x8a010000 chunk002
 ...
 ```
 
