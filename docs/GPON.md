@@ -10,7 +10,7 @@
 | `980-01`, `980-02` | xPON PHY driver: the unchanged import, then the changes for the EN7523 |
 | `980-03`, `980-04` | optical front end with the EN7571, same way |
 | `980-05`, `980-06` | xPON core, OAM (EPON) and OMCI agent, same way |
-| `980-07` | **prototype**: hooks in `airoha_eth` for the MAC |
+| `980-07` | hooks in `airoha_eth` for the MAC |
 | `980-08`, `980-09` | **prototype**: MAC driver with PLOAM, the import and the changes |
 | `dt/en7523-gpon.dtsi` | device tree nodes of the SoC, all disabled; its header names what the board has to add |
 | `gpon/config` | kernel symbols |
@@ -20,16 +20,17 @@ The imports come from [Sirherobrine23/airoha_kernel](https://github.com/Sirherob
 commit `be17661b`, by Matheus Sampaio Queiroga and the authors named in the files. The changes come from
 the ports to the vGP-42X6V1 and the GW040-NS. Everything is GPL-2.0, see the SPDX line of each file.
 
-## What is wrong with 980-07
+## What 980-07 changes
 
-It must not be merged as it is. It takes more from another port than GPON needs:
+Only what the MAC driver calls: register the link, enable the datapath and the T-CONT channels, GEM port to
+service table, OMCI in both directions, schedule of the queues. All of it needs a GDM2 node with
+`airoha,xpon-managed`. Without that node the setup of the frame engine and of the QDMA is the old one.
 
-* the entries of the hardware flow table become 64 bytes instead of 80, for every SoC. NAT offload that
-  works today may stop working, and EN7581 and AN7583 would need their own test;
-* the PPE takes only IPv4 TCP by default (`airoha_eth.en7523_offload`);
-* some comments still name the port it comes from.
+It does not touch the flow table, the PPE, the NPU, the buffer sizes, LRO or the offload features of the
+other ports: `airoha_ppe.o` and `airoha_npu.o` are the same with and without `patches/gpon`. NAT offload
+between the PON and the LAN is refused by the driver, those frames go through the CPU.
 
-The way forward is a small patch with only the hooks. Until then use it to read and to compile.
+An earlier version of this patch changed the flow table entries from 80 to 64 bytes for every SoC. That is gone.
 
 ## Build
 
