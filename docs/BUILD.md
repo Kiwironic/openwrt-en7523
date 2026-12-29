@@ -184,6 +184,28 @@ cp $REPO/package-fixes/wpad.init \
    package/network/services/hostapd/files/wpad.init
 ```
 
+### 3k. OpenWrt Tree Changes
+
+A few files of the OpenWrt tree itself are modified. The diffs in
+`openwrt-tree/` are against OpenWrt commit `3052766a83f1` (2026-08-24,
+Linux 6.18.44), the commit this port was built and tested on. Apply them from
+the OpenWrt build root:
+
+```bash
+for d in $REPO/openwrt-tree/*.diff; do git apply "$d"; done
+```
+
+- `010` — `en7523.dtsi`: adds the `npu_binary` label used by the board DTS,
+  and makes the SCU a `syscon`/`simple-mfd` with a `pinctrl` child node
+- `020` — `en7523/config-6.18`: LEDs, GPIO keys, MT7530 DSA, EN7523 PCS,
+  thermal, `CONFIG_ECONET_NPU=m`
+- `030` — `generic/config-6.18`: drops the `DEBUG_LL`/`DEBUG_UART` defaults
+- `040` — `button-hotplug`: drops the `kmod-input-core` dependency
+  (`CONFIG_INPUT=y` is built in)
+
+`205-pinctrl-airoha-make-irq-optional.patch` (copied in step 3a) is required by
+the `pinctrl` node from `010`: the EN7523 has no GPIO interrupt line.
+
 ## Step 4: Configure the Build
 
 ```bash
