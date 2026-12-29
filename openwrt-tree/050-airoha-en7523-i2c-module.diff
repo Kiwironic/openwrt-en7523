@@ -1,0 +1,21 @@
+diff --git a/target/linux/airoha/modules.mk b/target/linux/airoha/modules.mk
+--- a/target/linux/airoha/modules.mk
++++ b/target/linux/airoha/modules.mk
+@@ -22,4 +22,17 @@
+ 
+ $(eval $(call KernelPackage,pwm-airoha))
+ 
++define KernelPackage/i2c-mt7621
++  SUBMENU:=$(OTHER_MENU)
++  TITLE:=Airoha EN7523 I2C controller
++  DEPENDS:=@TARGET_airoha_en7523 +kmod-i2c-core
++  KCONFIG:=CONFIG_I2C_MT7621
++  FILES:=$(LINUX_DIR)/drivers/i2c/busses/i2c-mt7621.ko
++  AUTOLOAD:=$(call AutoProbe,i2c-mt7621)
++endef
+ 
++define KernelPackage/i2c-mt7621/description
++ Kernel module for the I2C controller of the EN7523, which is that of the MT7621
++endef
++
++$(eval $(call KernelPackage,i2c-mt7621))
