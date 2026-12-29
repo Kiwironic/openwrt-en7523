@@ -1,5 +1,5 @@
 diff --git a/target/linux/airoha/dts/en7523.dtsi b/target/linux/airoha/dts/en7523.dtsi
-index 98c902f6f..cc5df5f7a 100644
+index 98c902f6f..f0d1b4b84 100644
 --- a/target/linux/airoha/dts/en7523.dtsi
 +++ b/target/linux/airoha/dts/en7523.dtsi
 @@ -16,7 +16,7 @@
@@ -11,21 +11,31 @@ index 98c902f6f..cc5df5f7a 100644
  			no-map;
  			reg = <0x84000000 0xA00000>;
  		};
-@@ -86,11 +86,16 @@
+@@ -86,7 +86,7 @@
  	};
  
  	scu: system-controller@1fa20000 {
 -		compatible = "airoha,en7523-scu";
-+		compatible = "airoha,en7523-scu", "syscon", "simple-mfd";
++		compatible = "airoha,en7523-scu", "syscon";
  		reg = <0x1fa20000 0x400>,
  		      <0x1fb00000 0x1000>;
  		#clock-cells = <1>;
- 		#reset-cells = <1>;
+@@ -146,6 +146,18 @@
+ 		#gpio-cells = <2>;
+ 	};
+ 
++	system-controller@1fbf0200 {
++		compatible = "syscon", "simple-mfd";
++		reg = <0x1fbf0200 0xc0>;
 +
 +		pinctrl: pinctrl {
 +			compatible = "airoha,en7523-pinctrl";
 +			airoha,chip-scu = <&scu>;
++			gpio-controller;
++			#gpio-cells = <2>;
 +		};
- 	};
- 
- 	gic: interrupt-controller@9000000 {
++	};
++
+ 	pcie0: pcie@1fa91000 {
+ 		compatible = "airoha,en7523-pcie", "mediatek,mt7622-pcie";
+ 		device_type = "pci";
