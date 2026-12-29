@@ -74,6 +74,8 @@ This includes:
 - `930-*.patch` — EN7523 Ethernet/DSA/PCS patch set (11 patches)
 - `950-*.patch` — Econet NPU driver
 - `960-*.patch` — PCI quirk for root port BAR 0
+- `970-*.patch` — EN7523 resets, `pon` pin group and I2C controller, needed by the GPON drivers
+- `970-*.patch` — clock, pinctrl and I2C changes that GPON will need
 
 ### 3b. mt76 LED Patches
 
@@ -201,6 +203,8 @@ for d in $REPO/openwrt-tree/*.diff; do git apply "$d"; done
 - `030` — `generic/config-6.18`: drops the `DEBUG_LL`/`DEBUG_UART` defaults
 - `040` — `button-hotplug`: drops the `kmod-input-core` dependency
   (`CONFIG_INPUT=y` is built in)
+- `050` — `modules.mk`: adds the package `kmod-i2c-mt7621`, so that the I2C driver (patch `970-04`)
+  can be built. It is not in the image unless you select it.
 
 `205-pinctrl-airoha-make-irq-optional.patch` (copied in step 3a) is required by
 the `pinctrl` node from `010`: the EN7523 has no GPIO interrupt line.
