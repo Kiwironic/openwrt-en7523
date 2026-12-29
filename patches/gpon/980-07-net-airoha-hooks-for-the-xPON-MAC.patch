@@ -26,9 +26,9 @@ Compiled only, not run on hardware in this form.
 Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
 ---
  drivers/net/ethernet/airoha/airoha_eth.c  | 1726 ++++++++++++++++++++-
- drivers/net/ethernet/airoha/airoha_eth.h  |  170 ++
+ drivers/net/ethernet/airoha/airoha_eth.h  |  173 +++
  drivers/net/ethernet/airoha/airoha_regs.h |   38 +
- 3 files changed, 1861 insertions(+), 73 deletions(-)
+ 3 files changed, 1864 insertions(+), 73 deletions(-)
 
 diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
 index 9cbed20..75e5d20 100644
@@ -2159,7 +2159,7 @@ index 9cbed20..75e5d20 100644
  			of_node_put(netdev->dev.of_node);
  		}
 diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
-index 7741925..c19d789 100644
+index 7741925..8b9ba2f 100644
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
 @@ -7,10 +7,12 @@
@@ -2341,16 +2341,19 @@ index 7741925..c19d789 100644
  };
  
  u32 airoha_rr(void __iomem *base, u32 offset);
-@@ -722,6 +848,8 @@ enum airoha_ids {
+@@ -722,6 +848,11 @@ enum airoha_ids {
  	en7523 = 0x7523,
  	en7581 = 0x7581,
  	an7583 = 0x7583,
 +
-+	airoha_en7523 = en7523, /* name in the xPON MAC driver */
++	/* names in the xPON MAC driver; no Ethernet support for the last two */
++	airoha_en7523 = en7523,
++	econet_en751221 = 0x751221,
++	econet_en7528 = 0x7528,
  };
  
  #define airoha_is(eth, ...) ({ \
-@@ -760,6 +888,48 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
+@@ -760,6 +891,48 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
  	}
  }
  
