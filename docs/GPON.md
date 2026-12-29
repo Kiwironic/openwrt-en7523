@@ -78,11 +78,20 @@ Never publish the calibration, the GPON serial number or a copy of the flash.
 
 ## First test on this router
 
-Boot from RAM, nothing is written to flash. **No fibre for steps 1 and 2.**
+Add the nodes of the board, on top of the build steps above:
+
+```bash
+cp $REPO/dt/en7523-ax3000-gpon-test.dtsi target/linux/airoha/dts/
+printf '#include "en7523-gpon.dtsi"\n#include "en7523-ax3000-gpon-test.dtsi"\n' >> target/linux/airoha/dts/en7523-ax3000-router.dts
+```
+
+Select `kmod-airoha-xpon`, `kmod-airoha-lddla`, `kmod-phy-airoha-xpon` and `kmod-i2c-mt7621`. Boot the initramfs
+from RAM, nothing is written to flash. **No fibre for steps 1 and 2.**
 
 1. Before the driver: measure GPIO16 and the supply behind GPIO21, or at least put a power meter on the
    connector, from power-on until a minute after the boot. Expected: no light at any time.
-2. Load the modules by hand, on the serial console: `phy-airoha-xpon`, `airoha_lddla`, `airoha-xpon`.
+2. Load the modules by hand, on the serial console: `i2c-mt7621`, `phy-airoha-xpon`, `airoha_lddla`,
+   `airoha-xpon`.
    Without `gpon_listen_only=0` the MAC keeps `TX_DISABLE` high. Keep `dmesg | grep -iE 'xpon|en757|gpon'`.
    Expected without a fibre: `state=0` or `state=2`, `los=1`, a calibration of kind EN7571. Meter: no light.
 3. Only then the fibre: `state=6`, "xPON PHY ready", and `gpon_ploam_rx` of the `xmac` device counts up.
