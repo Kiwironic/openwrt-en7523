@@ -372,7 +372,7 @@
 			reg = <0x06fc0000 0x00240000>;
 			read-only;
 
-			nvmem-layout {
+			reservearea_layout: nvmem-layout {
 				compatible = "fixed-layout";
 				#address-cells = <1>;
 				#size-cells = <1>;

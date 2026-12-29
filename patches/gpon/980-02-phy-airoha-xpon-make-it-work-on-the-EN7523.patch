@@ -1,0 +1,1966 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:05:38 +0700
+Subject: [PATCH] phy: airoha: xpon: make it work on the EN7523
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Leave out registers that hang the bus, set up SCU, PMA and VCO band the way the
+vendor firmware does, use the interrupt, restart a receiver that does not
+lock, keep the transmitter off until the MAC asks for it.
+
+The oscillator values are programmed only with "airoha,pma-ncpo" in the device
+tree. The GW040-NS locks without the property, so find out per board.
+
+Patches 930-59, 950-02, 950-03, 950-08, 950-09, 950-13, 950-16, 950-18,
+950-20 to 950-23, 950-25, 950-28, 970-01 to 970-03, 970-27, 970-31 and 970-39
+of https://github.com/gianguyen14/econet-42x6-openwrt, branch
+research/vgp42x6v1-gpon-preview, as far as they concern this file.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/phy/airoha/Kconfig           |   10 +
+ drivers/phy/airoha/Makefile          |    2 +
+ drivers/phy/airoha/phy-airoha-xpon.c | 1419 +++++++++++++++++++++++---
+ include/linux/phy/phy-airoha-xpon.h  |   39 +
+ 4 files changed, 1351 insertions(+), 119 deletions(-)
+
+diff --git a/drivers/phy/airoha/Kconfig b/drivers/phy/airoha/Kconfig
+index a88eb7d..20f137f 100644
+--- a/drivers/phy/airoha/Kconfig
++++ b/drivers/phy/airoha/Kconfig
+@@ -31,3 +31,13 @@ config PHY_AIROHA_AN7583_USB
+ 	  Say 'Y' here to add support for Airoha AN7583 USB PHY driver.
+ 	  This driver create the basic PHY instance and provides initialize
+ 	  callback for USB port.
++
++config PHY_AIROHA_XPON
++	tristate "Airoha/EcoNet xPON PHY driver"
++	depends on ARCH_AIROHA || COMPILE_TEST
++	depends on OF
++	select GENERIC_PHY
++	help
++	  SerDes/PHY driver for the xPON MAC complex found in Airoha/EcoNet
++	  SoCs (EN7523 and friends). It owns the PON SERDES lane used by the
++	  GPON/EPON MAC driver and exposes it through the generic PHY API.
+diff --git a/drivers/phy/airoha/Makefile b/drivers/phy/airoha/Makefile
+index 127a72b..3554b69 100644
+--- a/drivers/phy/airoha/Makefile
++++ b/drivers/phy/airoha/Makefile
+@@ -3,3 +3,5 @@
+ obj-$(CONFIG_PHY_AIROHA_PCIE)		+= phy-airoha-pcie.o
+ obj-$(CONFIG_PHY_AIROHA_USB)		+= phy-airoha-usb.o
+ obj-$(CONFIG_PHY_AIROHA_AN7583_USB)	+= phy-airoha-an7583-usb.o
++
++obj-$(CONFIG_PHY_AIROHA_XPON)		+= phy-airoha-xpon.o
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 12a8633..53e0d25 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -11,8 +11,12 @@
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/iopoll.h>
++#include <linux/math.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/phy/phy.h>
+ #include <linux/phy/phy-airoha-xpon.h>
+@@ -27,6 +31,7 @@
+ 
+ #define ECONET_SCU_PHY_CTRL0		0x860
+ #define ECONET_SCU_PHY_CTRL0_DIS	BIT(10)
++#define EN7523_SCU_UNIMPL_SENTINEL	0xdeadbeefU
+ #define ECONET_SCU_PHY_CTRL1		0x92c
+ #define ECONET_SCU_PHY_CTRL1_DIS	BIT(2)
+ 
+@@ -37,8 +42,15 @@
+ #define EN7528_SCU_REG_284_KEEP_REG580	BIT(9)
+ #define EN7523_SCU_WAN_MODE_GPON	0x00
+ #define EN7523_SCU_WAN_MODE_EPON	0x01
++#define EN7523_SCU_SSR3			0x094
++#define EN7523_SCU_SSR3_PON_MODE	GENMASK(14, 13)
++#define EN7523_SCU_SSR3_PON_GPON	(0x0 << 13)
+ #define EN7523_SCU_IOMUX_CTRL_3		0x218
+ #define EN7523_SCU_IOMUX_PON_EN		BIT(0)
++#define EN7523_NP_SCU_XTAL_SEL		0x254
++#define EN7523_NP_SCU_XTAL_25M		BIT(19)
++#define EN7523_GPON_NCPO_25M		0x63886595
++#define EN7523_GPON_NCPO_40M		0x3e353f7c
+ #define ECONET_XPON_TDCSET2		0x2d
+ #define ECONET_XPON_SETTING_EN757X	0x10f
+ 
+@@ -53,9 +65,19 @@
+ #define XPON_RX_FEC_STATUS		0x021c
+ #define XPON_RX_COUNTER_ENABLE		0x0230
+ #define XPON_RX_COUNTER_CTRL		0x0234
+-#define XPON_RX_BIP_COUNTER		0x024c
++#define XPON_RX_FEC_LATCH		BIT(0)
+ #define XPON_RX_BIP_LATCH		BIT(2)
+ #define XPON_RX_BIP_CLEAR		BIT(3)
++#define XPON_RX_FRAME_LATCH		BIT(4)
++#define XPON_RX_FEC_CORR_BYTES		0x0238
++#define XPON_RX_FEC_CORR_CODEWORDS	0x023c
++#define XPON_RX_FEC_UNCORR_CODEWORDS	0x0240
++#define XPON_RX_FEC_CODEWORDS		0x0244
++#define XPON_RX_FEC_SECONDS		0x0248
++#define XPON_RX_BIP_COUNTER		0x024c
++#define XPON_RX_FRAMES_LOW		0x0250
++#define XPON_RX_FRAMES_HIGH		0x0254
++#define XPON_RX_LOF_COUNTER		0x0258
+ #define XPON_RX_COUNTER_CTRL2		0x0298
+ #define XPON_GPON_PREAMBLE		0x0400
+ #define XPON_GPON_DELIMITER_GUARD	0x0404
+@@ -70,26 +92,54 @@
+ #define XPON_INT_ENABLE			0x05f0
+ #define XPON_INT_STATUS_CLR		0x05f4
+ #define XPON_INT_STATUS			0x05f8
++#define XPON_INT_LOS			BIT(0)
++#define XPON_INT_LOF			BIT(1)
++#define XPON_INT_READY			BIT(5)
++#define XPON_INT_ILLEGAL		BIT(6)
++#define XPON_INT_LOST			(XPON_INT_LOS | XPON_INT_LOF | \
++					 XPON_INT_ILLEGAL)
+ #define EN7528_XPON_REG_580		0x0580
+ 
++#define XPON_ANALOG_CTRL3		0x300c
++#define XPON_ANALOG_CTRL4		0x3010
+ #define XPON_RX_CTRL0			0x3028
+ #define XPON_PMA_CTRL0			0x4100
+ #define XPON_PMA_CTRL8			0x4110
+ #define XPON_PMA_CTRL12			0x4120
+ #define XPON_PMA_CTRL13			0x4124
++#define XPON_PMA_LCPLL_CFG0		0x4128
++#define XPON_PMA_TDC_CFG		0x412c
++#define XPON_PMA_NCPO_TX		0x4130
++#define XPON_PMA_LCPLL_TRIG		0x4134
++#define XPON_PMA_NCPO_RX		0x4148
++#define XPON_PMA_TDC_STATUS		0x4150
++#define XPON_PMA_KBAND_STATUS		0x4154
++#define XPON_PMA_NCPO_STATUS		0x415c
+ #define XPON_SERDES_CTRL0		0x4200
+ #define XPON_SERDES_RESET		0x4204
++#define XPON_SERDES_CTRL2		0x4208
+ #define XPON_SERDES_CTRL5		0x4214
+ #define XPON_SERDES_BEN_CTRL		0x4244
+ #define XPON_SERDES_CTRL18		0x4248
+ #define XPON_SERDES_CTRL19		0x424c
++#define XPON_RX_KBAND_CTRL		0x4304
+ #define XPON_GPON_TX_BIT_DELAY		0x433c
+ #define XPON_RX_MODE_CTRL		0x4344
+ #define XPON_CDR_CTRL			0x4530
++#define XPON_FREQ_CTRL0			0x4600
+ #define XPON_FREQ_CTRL			0x4608
++#define XPON_KBAND_CTRL0		0x4614
++#define XPON_KBAND_XTAL40		0x4618
++#define XPON_KBAND_CTRL1		0x461c
++#define XPON_KBAND_CTRL2		0x4620
+ #define XPON_PMA_INT_STATUS		0x4800
+ #define XPON_PMA_INT_ENABLE		0x4804
+ #define XPON_PMA_INT_STATUS_CLR		0x4808
++#define XPON_PMA_INT_ROGUE		BIT(7)
++#define XPON_PMA_ROGUE_CTRL		0x480c
++#define XPON_PMA_ROGUE_ENABLE		BIT(12)
++#define XPON_PMA_ROGUE_LENGTH		0x4810
++#define XPON_PMA_ROGUE_LENGTH_MASK	GENMASK(15, 0)
+ 
+ #define XPON_PHYSET1_TX_LOCK_REF	BIT(24)
+ #define XPON_PHYFWREADY_READY		BIT(0)
+@@ -150,6 +200,20 @@
+ #define XPON_TDCSET2_EN7571		0x0000002d
+ #define XPON_GPON_DELIMITER_DEFAULT	0xaaab5983
+ #define XPON_READY_RECOVERY_MS		5000
++/* Boards with programmed oscillators: look more often, recover sooner. */
++#define XPON_READY_POLL_MS		1000
++#define XPON_LOST_RECOVERY_MS		50
++/* More interrupts than this in a second: mask them until the next poll. */
++#define XPON_IRQ_LIMIT			200
++
++#define XPON_PMA_TDC_CODE		GENMASK(3, 0)
++#define XPON_PMA_TDC_CODE_GOOD		11
++#define XPON_PMA_TDC_TRIES		7
++#define XPON_PMA_KBAND_DONE		BIT(16)
++#define XPON_PMA_KBAND_FAIL		BIT(17)
++#define XPON_PMA_KBAND_BAND		GENMASK(6, 0)
++#define XPON_PMA_NCPO_TOLERANCE		0x10000
++#define XPON_KBAND_AFTER_FAILURES	10
+ 
+ struct airoha_xpon_phy;
+ 
+@@ -162,14 +226,24 @@ struct airoha_xpon_phy_soc_data {
+ 	bool has_integrated_pma;
+ 	bool manages_fw_ready;
+ 	bool has_gpon_bip;
++	bool has_gpon_counters;
++	bool no_ext_preamble_reg;
++	bool no_fec_status_reg;
+ 	int (*configure)(struct airoha_xpon_phy *priv);
+ };
+ 
++/* Bits of airoha_xpon_phy.flags */
++enum {
++	/* The interrupt saw the link go; the ready work has to redo its part. */
++	XPON_PHY_LINK_LOST,
++};
++
+ struct airoha_xpon_phy {
+ 	struct device *dev;
+ 	const struct airoha_xpon_phy_soc_data *soc;
+ 	void __iomem *base;
+ 	struct regmap *scu;
++	struct regmap *chip_scu;
+ 	struct gpio_desc *tx_disable_gpio;
+ 	struct gpio_desc *vcc_disable_gpio;
+ 	struct reset_control *reset;
+@@ -179,6 +253,39 @@ struct airoha_xpon_phy {
+ 	bool initialized;
+ 	bool powered;
+ 	bool ready_reported;
++	bool ext_preamble_mmio_verified;
++	u32 ext_preamble_told;	/* what the log says already */
++
++	/* EN7523: oscillators programmed for the crystal */
++	bool pma_ncpo;
++	bool xtal_25m;
++	bool was_ready;
++	unsigned int recovery_failures;
++	unsigned long next_recovery;
++	u32 last_sta1;
++	unsigned int sta1_changes;	/* since the last report */
++	unsigned long last_report;
++	bool ready_dumped;
++
++	/* Optional interrupt; without it the ready work polls. */
++	int irq;
++	bool irq_on;
++	bool irq_held;
++	unsigned int irq_count;
++	unsigned long irq_window;
++	unsigned long flags;
++	/* Light outside a burst: the transmitter stays off until a reload. */
++	bool rogue;
++	/* The system goes down: off, whatever the MAC driver still asks for. */
++	bool tx_shut;
++
++	/* Protects the event handler against its removal. */
++	spinlock_t event_lock;
++	airoha_xpon_phy_event_fn event_fn;
++	void *event_data;
++
++	/* Serializes PHY lifecycle transitions against runtime-gated 0x0408 MMIO. */
++	struct mutex lifecycle_lock;
+ 	/* Serializes the RX counter command register (latch/clear). */
+ 	spinlock_t counter_lock;
+ };
+@@ -204,6 +311,239 @@ static void airoha_xpon_phy_rmw(struct airoha_xpon_phy *priv, u32 reg,
+ 	airoha_xpon_phy_write(priv, reg, regval);
+ }
+ 
++/*
++ * On EN7523 the address 0x1faf0408 (XPON_GPON_EXT_PREAMBLE) is not decoded by the
++ * bus: any access, read or write, stalls it with no timeout and takes the whole
++ * SoC down (loss of console and network). This SoC does not implement the legacy
++ * GPON register group; its PON is driven through the PMA/PCS block instead. Keep
++ * the shared PHY driver usable on EN7523 by never touching that address.
++ */
++/*
++ * Safe runtime opt-in for EN7523 XPON_GPON_EXT_PREAMBLE (0x1faf0408).
++ * Default false (0) keeps boot behaviour 100% identical to v1.0.11 (0x0408 is
++ * never touched during boot or probe). Permissions are root-only (0600) and
++ * no persistent override is installed, so a power cycle always resets it to 0.
++ */
++static bool en7523_allow_ext_preamble;
++module_param(en7523_allow_ext_preamble, bool, 0600);
++MODULE_PARM_DESC(en7523_allow_ext_preamble,
++		 "Allow EN7523 XPON_GPON_EXT_PREAMBLE (0x0408) MMIO access (default 0: safe boot)");
++
++/*
++ * Boards with an EN7523 need one of two PMA setups: with the wrong one the
++ * receiver never reaches PHY_READY. The device tree names it; this parameter
++ * is for bring-up of a board whose setup is not known. It is read at every
++ * start of the PHY.
++ */
++static int en7523_pma_ncpo = -1;
++module_param(en7523_pma_ncpo, int, 0600);
++MODULE_PARM_DESC(en7523_pma_ncpo,
++		 "EN7523 PMA oscillators: -1 as in the device tree (default), 0 keep reset values, 1 program for the crystal");
++
++/*
++ * The PHY can watch for light outside the bursts of the MAC. A board needs the
++ * length of the longest gap its transmitter shows in normal operation before
++ * this can be used, so it is off by default, as in the vendor firmware.
++ */
++static uint en7523_rogue_ns;
++module_param(en7523_rogue_ns, uint, 0400);
++MODULE_PARM_DESC(en7523_rogue_ns,
++		 "EN7523: switch the transmitter off when it emits for longer than this outside a burst, in ns (default 0: off, at most 262140)");
++
++static bool airoha_xpon_phy_fw_ready(struct airoha_xpon_phy *priv);
++
++struct airoha_xpon_phy_scu_diag {
++	u32 ctrl0;
++	u32 ctrl1;
++	u32 ssr3;
++	u32 iomux3;
++	bool scu_valid;
++	bool iomux_valid;
++	bool fw_ready;
++};
++
++static void airoha_xpon_phy_sample_scu_diag(struct airoha_xpon_phy *priv,
++					    struct airoha_xpon_phy_scu_diag *d)
++{
++	memset(d, 0, sizeof(*d));
++	if (priv->initialized && READ_ONCE(priv->powered))
++		d->fw_ready = airoha_xpon_phy_fw_ready(priv);
++	if (priv->scu &&
++	    !regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &d->ctrl0) &&
++	    !regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &d->ctrl1) &&
++	    !regmap_read(priv->scu, EN7523_SCU_SSR3, &d->ssr3))
++		d->scu_valid = true;
++	if (priv->chip_scu &&
++	    !regmap_read(priv->chip_scu, EN7523_SCU_IOMUX_CTRL_3, &d->iomux3))
++		d->iomux_valid = true;
++}
++
++/*
++ * Caller MUST hold priv->lifecycle_lock.
++ * Verifies all EN7523 prerequisites (runtime opt-in, PHY initialized & powered
++ * in GPON mode, FW_READY asserted, SCU PHY_CTRL0/PHY_CTRL1 un-gated, SSR3 in
++ * GPON mode) before permitting any MMIO access to 0x1faf0408.
++ */
++static bool airoha_xpon_phy_ext_preamble_allowed_locked(
++	struct airoha_xpon_phy *priv, const char **reason,
++	struct airoha_xpon_phy_scu_diag *diag_out)
++{
++	struct airoha_xpon_phy_scu_diag d;
++
++	if (!priv->soc->no_ext_preamble_reg) {
++		if (diag_out)
++			memset(diag_out, 0, sizeof(*diag_out));
++		return true;
++	}
++
++	airoha_xpon_phy_sample_scu_diag(priv, &d);
++	if (diag_out)
++		*diag_out = d;
++
++	if (!READ_ONCE(en7523_allow_ext_preamble)) {
++		*reason = "param-disabled";
++		return false;
++	}
++
++	if (!priv->initialized || !READ_ONCE(priv->powered) ||
++	    priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON) {
++		*reason = "phy-not-powered-gpon";
++		return false;
++	}
++
++	if (!d.fw_ready) {
++		*reason = "fw-not-ready";
++		return false;
++	}
++
++	if (!d.scu_valid) {
++		*reason = "scu-read-failed";
++		return false;
++	}
++
++	/*
++	 * Live GW040-NS v1.0.13 hardware telemetry proved legacy GPIO_SSR
++	 * (0x1fb00860) is unimplemented on EN7523 silicon and permanently
++	 * reads back 0xdeadbeef (whose bit 10 happens to be 1), while pinmux
++	 * moved to NP-SCU IOMUX_CTRL_3 (0x1fa20218). Accept the 0xdeadbeef
++	 * sentinel only when real EN7523 prerequisites (CTRL1, SSR3, IOMUX3,
++	 * FW_READY) are all verified; reject any non-sentinel value with BIT(10).
++	 */
++	if (d.ctrl0 != EN7523_SCU_UNIMPL_SENTINEL &&
++	    (d.ctrl0 & ECONET_SCU_PHY_CTRL0_DIS)) {
++		*reason = "scu-ctrl0-gated";
++		return false;
++	}
++
++	if (d.ctrl1 & ECONET_SCU_PHY_CTRL1_DIS) {
++		*reason = "scu-ctrl1-gated";
++		return false;
++	}
++
++	if ((d.ssr3 & EN7523_SCU_SSR3_PON_MODE) != EN7523_SCU_SSR3_PON_GPON) {
++		*reason = "scu-ssr3-not-gpon";
++		return false;
++	}
++
++	if (priv->chip_scu &&
++	    (!d.iomux_valid || !(d.iomux3 & EN7523_SCU_IOMUX_PON_EN))) {
++		*reason = "scu-iomux-not-pon";
++		return false;
++	}
++
++	*reason = "ok";
++	return true;
++}
++
++static bool airoha_xpon_phy_write_ext_preamble_locked(
++	struct airoha_xpon_phy *priv, u32 mask, u32 val,
++	u32 *readback_out, const char **reason_out,
++	struct airoha_xpon_phy_scu_diag *diag_out)
++{
++	struct airoha_xpon_phy_scu_diag d;
++	const char *reason = "ok";
++	u32 rb;
++	bool first_en7523;
++
++	if (!airoha_xpon_phy_ext_preamble_allowed_locked(priv, &reason, &d)) {
++		if (diag_out)
++			*diag_out = d;
++		if (reason_out)
++			*reason_out = reason;
++		if (readback_out)
++			*readback_out = 0;
++		return false;
++	}
++	if (diag_out)
++		*diag_out = d;
++
++	first_en7523 = priv->soc->no_ext_preamble_reg &&
++		       !priv->ext_preamble_mmio_verified;
++	if (first_en7523) {
++		dev_info(priv->dev,
++			 "EN7523: attempting first GPON 0x0408 MMIO write (mask=%#010x val=%#010x fw_ready=1 scu_ctrl0=%#010x scu_ctrl1=%#010x ssr3=%#010x)\n",
++			 mask, val, d.ctrl0, d.ctrl1, d.ssr3);
++		mb();
++	}
++
++	airoha_xpon_phy_rmw(priv, XPON_GPON_EXT_PREAMBLE, mask, val);
++	rb = airoha_xpon_phy_read(priv, XPON_GPON_EXT_PREAMBLE);
++
++	if (first_en7523) {
++		priv->ext_preamble_mmio_verified = true;
++		dev_info(priv->dev,
++			 "EN7523: first GPON 0x0408 MMIO readback OK: reg=%#010x\n",
++			 rb);
++	}
++
++	if (readback_out)
++		*readback_out = rb;
++	if (reason_out)
++		*reason_out = "ok";
++	return true;
++}
++
++static bool airoha_xpon_phy_read_ext_preamble_locked(
++	struct airoha_xpon_phy *priv, u32 *val_out, const char **reason_out)
++{
++	struct airoha_xpon_phy_scu_diag d;
++	const char *reason = "ok";
++	u32 rb;
++	bool first_en7523;
++
++	if (!airoha_xpon_phy_ext_preamble_allowed_locked(priv, &reason, &d)) {
++		if (val_out)
++			*val_out = 0;
++		if (reason_out)
++			*reason_out = reason;
++		return false;
++	}
++
++	first_en7523 = priv->soc->no_ext_preamble_reg &&
++		       !priv->ext_preamble_mmio_verified;
++	if (first_en7523) {
++		dev_info(priv->dev,
++			 "EN7523: attempting first GPON 0x0408 MMIO read (fw_ready=1 scu_ctrl0=%#010x scu_ctrl1=%#010x ssr3=%#010x)\n",
++			 d.ctrl0, d.ctrl1, d.ssr3);
++		mb();
++	}
++
++	rb = airoha_xpon_phy_read(priv, XPON_GPON_EXT_PREAMBLE);
++
++	if (first_en7523) {
++		priv->ext_preamble_mmio_verified = true;
++		dev_info(priv->dev,
++			 "EN7523: first GPON 0x0408 MMIO readback OK: reg=%#010x\n",
++			 rb);
++	}
++
++	if (val_out)
++		*val_out = rb;
++	if (reason_out)
++		*reason_out = "ok";
++	return true;
++}
++
+ static u32 airoha_xpon_phy_state(struct airoha_xpon_phy *priv)
+ {
+ 	return FIELD_GET(XPON_PHYSTA1_STATE_MASK,
+@@ -229,10 +569,87 @@ static u32 airoha_xpon_phy_rx_sync(struct airoha_xpon_phy *priv)
+ 
+ static bool airoha_xpon_phy_los(struct airoha_xpon_phy *priv)
+ {
++	/*
++	 * EN7523 does not decode the legacy GPON register group: an access to
++	 * that block stalls the bus with no timeout and takes the whole SoC
++	 * down (no console, no LAN) - the same failure mode already worked
++	 * around for the FEC status registers, see
++	 * airoha_xpon_phy_get_gpon_fec_status().  XPON_TRANS_STATUS lives in
++	 * that block, and it only bites once the PHY has locked to a
++	 * downstream signal: that is why booting with the fibre connected hung
++	 * with no console output at all, while a boot without light survived.
++	 * XPON_PHYSTA1_READY already encodes "downstream signal usable"
++	 * (sta1=0x01180000 with light vs 0x01080000 without), so derive LOS
++	 * from it and never touch the stalling block on this SoC.
++	 */
++	if (priv->soc->no_fec_status_reg)
++		return !airoha_xpon_phy_ready(priv);
++
+ 	return airoha_xpon_phy_read(priv, XPON_TRANS_STATUS) &
+ 		XPON_TRANS_STATUS_LOS;
+ }
+ 
++/*
++ * With programmed oscillators the link counts once the ready work has settled
++ * the TDC and restarted the clocking behind it: that disturbs the MAC, so the
++ * MAC must not start on the bare status bit.
++ */
++static bool airoha_xpon_phy_usable(struct airoha_xpon_phy *priv)
++{
++	if (!airoha_xpon_phy_ready(priv))
++		return false;
++	if (!priv->pma_ncpo)
++		return true;
++
++	/* Pairs with clear_bit_unlock() in the ready work. */
++	return !test_bit_acquire(XPON_PHY_LINK_LOST, &priv->flags) &&
++		READ_ONCE(priv->ready_reported);
++}
++
++static void airoha_xpon_phy_notify(struct airoha_xpon_phy *priv,
++				   enum airoha_xpon_phy_event event)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->event_lock, flags);
++	if (priv->event_fn)
++		priv->event_fn(priv->event_data, event);
++	spin_unlock_irqrestore(&priv->event_lock, flags);
++}
++
++/**
++ * airoha_xpon_phy_set_event_handler() - ask to be told about link changes
++ * @phy: the xPON PHY
++ * @fn: handler, or NULL to remove it; called with a spinlock held, possibly
++ *	from a hard interrupt
++ * @data: first argument of @fn
++ *
++ * Events are hints to look at airoha_xpon_phy_get_link_state() at once. A PHY
++ * without an interrupt sends them late or not at all, so the caller still has
++ * to poll. When this returns, the previous handler is no longer running.
++ */
++int airoha_xpon_phy_set_event_handler(struct phy *phy,
++				      airoha_xpon_phy_event_fn fn, void *data)
++{
++	struct airoha_xpon_phy *priv;
++	unsigned long flags;
++
++	if (!phy)
++		return -EINVAL;
++
++	priv = phy_get_drvdata(phy);
++	if (!priv)
++		return -ENODEV;
++
++	spin_lock_irqsave(&priv->event_lock, flags);
++	priv->event_fn = fn;
++	priv->event_data = data;
++	spin_unlock_irqrestore(&priv->event_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_event_handler);
++
+ int airoha_xpon_phy_get_link_state(struct phy *phy, bool *ready, bool *los)
+ {
+ 	struct airoha_xpon_phy *priv;
+@@ -250,8 +667,11 @@ int airoha_xpon_phy_get_link_state(struct phy *phy, bool *ready, bool *los)
+ 		return 0;
+ 	}
+ 
+-	*ready = airoha_xpon_phy_ready(priv);
+-	*los = airoha_xpon_phy_los(priv);
++	*ready = airoha_xpon_phy_usable(priv);
++	if (priv->soc->no_fec_status_reg)
++		*los = !*ready;
++	else
++		*los = airoha_xpon_phy_los(priv);
+ 
+ 	return 0;
+ }
+@@ -313,6 +733,48 @@ int airoha_xpon_phy_take_gpon_bip(struct phy *phy, u32 *count)
+ }
+ EXPORT_SYMBOL_GPL(airoha_xpon_phy_take_gpon_bip);
+ 
++/*
++ * Read the downstream frame and FEC counters. They keep counting from the
++ * start of the PHY; the caller works with differences. Safe in atomic context.
++ */
++int airoha_xpon_phy_get_gpon_counters(struct phy *phy,
++				      struct airoha_xpon_phy_gpon_counters *c)
++{
++	struct airoha_xpon_phy *priv;
++	unsigned long flags;
++	int ret;
++
++	if (!c)
++		return -EINVAL;
++
++	ret = airoha_xpon_phy_get_active_gpon(phy, &priv);
++	if (ret)
++		return ret;
++	if (!priv->soc->has_gpon_counters)
++		return -EOPNOTSUPP;
++
++	spin_lock_irqsave(&priv->counter_lock, flags);
++	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, XPON_RX_FEC_LATCH);
++	c->fec_corrected_bytes =
++		airoha_xpon_phy_read(priv, XPON_RX_FEC_CORR_BYTES);
++	c->fec_corrected_codewords =
++		airoha_xpon_phy_read(priv, XPON_RX_FEC_CORR_CODEWORDS);
++	c->fec_uncorrectable_codewords =
++		airoha_xpon_phy_read(priv, XPON_RX_FEC_UNCORR_CODEWORDS);
++	c->fec_codewords = airoha_xpon_phy_read(priv, XPON_RX_FEC_CODEWORDS);
++	c->fec_seconds = airoha_xpon_phy_read(priv, XPON_RX_FEC_SECONDS);
++
++	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, XPON_RX_FRAME_LATCH);
++	c->frames = airoha_xpon_phy_read(priv, XPON_RX_FRAMES_HIGH);
++	c->frames <<= 32;
++	c->frames |= airoha_xpon_phy_read(priv, XPON_RX_FRAMES_LOW);
++	c->lof = airoha_xpon_phy_read(priv, XPON_RX_LOF_COUNTER);
++	spin_unlock_irqrestore(&priv->counter_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_xpon_phy_get_gpon_counters);
++
+ int airoha_xpon_phy_get_gpon_tx_counters(struct phy *phy,
+ 					 u32 *frame_count,
+ 					 u32 *burst_count)
+@@ -392,6 +854,20 @@ int airoha_xpon_phy_get_gpon_fec_status(struct phy *phy,
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * EN7523 does not decode the legacy GPON register group. The TX FEC
++	 * status register (0x040c) sits in the same 0x040x block as the fatal
++	 * XPON_GPON_EXT_PREAMBLE (0x0408): an access there stalls the bus with
++	 * no timeout and takes the whole SoC down (loss of console and LAN).
++	 * Report "not supported" instead of touching either FEC status
++	 * register on this SoC. This is reached from the OMCI telemetry path,
++	 * which is why opening the LuCI OMCI page used to hang the board.
++	 */
++	if (priv->soc->no_fec_status_reg) {
++		dev_dbg_once(priv->dev,
++			     "EN7523: skip FEC 0x021c/0x040c read (registers not decoded)\n");
++		return -EOPNOTSUPP;
++	}
+ 	*downstream = airoha_xpon_phy_read(priv, XPON_RX_FEC_STATUS) &
+ 			  XPON_FEC_STATUS_ACTIVE;
+ 	*upstream = airoha_xpon_phy_read(priv, XPON_TX_FEC_STATUS) &
+@@ -450,8 +926,11 @@ int airoha_xpon_phy_set_gpon_extended_preamble(struct phy *phy,
+ 					       u8 o3_o4_preamble,
+ 					       u8 o5_preamble)
+ {
++	struct airoha_xpon_phy_scu_diag diag;
+ 	struct airoha_xpon_phy *priv;
+-	u32 mask, val;
++	const char *reason = "ok";
++	u32 mask, val, told, regval = 0;
++	bool programmed;
+ 	int ret;
+ 
+ 	ret = airoha_xpon_phy_get_active_gpon(phy, &priv);
+@@ -466,11 +945,29 @@ int airoha_xpon_phy_set_gpon_extended_preamble(struct phy *phy,
+ 	      FIELD_PREP(XPON_GPON_EXT_OPER_MASK,
+ 			 AIROHA_XPON_PHY_GPON_OPER_RANGING);
+ 
+-	airoha_xpon_phy_rmw(priv, XPON_GPON_EXT_PREAMBLE, mask, val);
+-	dev_dbg(priv->dev,
+-		"GPON PHY extended preamble programmed: O3/O4=%u O5=%u reg=%#010x\n",
+-		 o3_o4_preamble, o5_preamble,
+-		 airoha_xpon_phy_read(priv, XPON_GPON_EXT_PREAMBLE));
++	mutex_lock(&priv->lifecycle_lock);
++	programmed = airoha_xpon_phy_write_ext_preamble_locked(priv, mask, val,
++							       &regval, &reason,
++							       &diag);
++	/* The OLT repeats its Extended_Burst_Length for ever. */
++	told = BIT(31) | (u32)programmed << 16 | o3_o4_preamble << 8 |
++	       o5_preamble;
++	swap(told, priv->ext_preamble_told);
++	mutex_unlock(&priv->lifecycle_lock);
++
++	if (told == priv->ext_preamble_told)
++		return 0;
++	if (programmed)
++		dev_info(priv->dev,
++			 "GPON PHY extended preamble PROGRAMMED: O3/O4=%u O5=%u reg=%#010x\n",
++			 o3_o4_preamble, o5_preamble, regval);
++	else
++		dev_info(priv->dev,
++			 "GPON PHY extended preamble SKIPPED: O3/O4=%u O5=%u (en7523_allow=%u reason=%s scu_ok=%u ctrl0=%#010x ctrl1=%#010x ssr3=%#010x fw=%u)\n",
++			 o3_o4_preamble, o5_preamble,
++			 READ_ONCE(en7523_allow_ext_preamble), reason,
++			 diag.scu_valid, diag.ctrl0, diag.ctrl1, diag.ssr3,
++			 diag.fw_ready);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_gpon_extended_preamble);
+@@ -498,7 +995,7 @@ int airoha_xpon_phy_set_gpon_bit_delay(struct phy *phy, u8 delay)
+ 			    priv->soc->gpon_bit_delay_mask |
+ 			     priv->soc->gpon_bit_delay_enable,
+ 			    field_prep(priv->soc->gpon_bit_delay_mask, delay) |
+-			     priv->soc->gpon_bit_delay_enable);
++			     (delay ? priv->soc->gpon_bit_delay_enable : 0));
+ 	dev_dbg(priv->dev, "GPON PHY TX bit delay=%u reg=%#010x\n", delay,
+ 		airoha_xpon_phy_read(priv, priv->soc->gpon_bit_delay_reg));
+ 	return 0;
+@@ -532,19 +1029,43 @@ int airoha_xpon_phy_set_gpon_oper_state(
+ 		return -EINVAL;
+ 	}
+ 
+-	airoha_xpon_phy_rmw(priv, XPON_GPON_EXT_PREAMBLE, mask, val);
+-	dev_info(priv->dev,
+-		 "GPON PHY operational state=%u reg=%#010x\n",
+-		 state, airoha_xpon_phy_read(priv, XPON_GPON_EXT_PREAMBLE));
++	{
++		struct airoha_xpon_phy_scu_diag diag;
++		const char *reason = "ok";
++		u32 regval = 0;
++		bool programmed;
++
++		mutex_lock(&priv->lifecycle_lock);
++		programmed = airoha_xpon_phy_write_ext_preamble_locked(priv, mask, val,
++								       &regval, &reason,
++								       &diag);
++		mutex_unlock(&priv->lifecycle_lock);
++
++		if (programmed)
++			dev_info(priv->dev,
++				 "GPON PHY operational state=%u PROGRAMMED: reg=%#010x\n",
++				 state, regval);
++		else
++			dev_info_ratelimited(priv->dev,
++				 "GPON PHY operational state=%u SKIPPED (en7523_allow=%u reason=%s scu_ok=%u ctrl0=%#010x ctrl1=%#010x ssr3=%#010x fw=%u)\n",
++				 state, READ_ONCE(en7523_allow_ext_preamble), reason,
++				 diag.scu_valid, diag.ctrl0, diag.ctrl1, diag.ssr3,
++				 diag.fw_ready);
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_gpon_oper_state);
+ 
+-static void airoha_xpon_phy_dump(struct airoha_xpon_phy *priv,
+-				 const char *stage)
++static void airoha_xpon_phy_dump_locked(struct airoha_xpon_phy *priv,
++					const char *stage)
+ {
++	u32 ext_reg = 0;
++	const char *ext_reason = "ok";
++	bool ext_read = airoha_xpon_phy_read_ext_preamble_locked(priv, &ext_reg,
++								 &ext_reason);
++
+ 	dev_info(priv->dev,
+-		 "%s: soc=%s mode=%s ready=%u los=%u set3=%#010x set10=%#010x sta1=%#010x setting=%#010x tdc2=%#010x gpon=%#010x/%#010x/%#010x int=%#010x/%#010x\n",
++		 "%s: soc=%s mode=%s ready=%u los=%u set3=%#010x set10=%#010x sta1=%#010x setting=%#010x tdc2=%#010x gpon=%#010x/%#010x/%s(%#010x) int=%#010x/%#010x\n",
+ 		 stage, priv->soc->name,
+ 		 priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ?
+ 		 "GPON" : "EPON",
+@@ -556,16 +1077,17 @@ static void airoha_xpon_phy_dump(struct airoha_xpon_phy *priv,
+ 		 airoha_xpon_phy_read(priv, XPON_TDCSET2),
+ 		 airoha_xpon_phy_read(priv, XPON_GPON_PREAMBLE),
+ 		 airoha_xpon_phy_read(priv, XPON_GPON_DELIMITER_GUARD),
+-		 airoha_xpon_phy_read(priv, XPON_GPON_EXT_PREAMBLE),
++		 ext_read ? "HW" : "SKIPPED", ext_reg,
+ 		 airoha_xpon_phy_read(priv, XPON_INT_STATUS),
+ 		 airoha_xpon_phy_read(priv, XPON_INT_ENABLE));
+ 
+ 	if (priv->soc->manages_fw_ready)
+ 		dev_info(priv->dev,
+-			 "EN751221 status: fw_ready=%u rx_sync=%#x rx_synced=%u counters=%#010x/%#010x/%#010x/%#010x\n",
++			 "status: fw_ready=%u rx_sync=%#x counters=%#010x/%#010x/%#010x/%#010x\n",
+ 			 airoha_xpon_phy_fw_ready(priv),
++			 /* 0x021c, see airoha_xpon_phy_get_gpon_fec_status() */
++			 priv->soc->no_fec_status_reg ? 0 :
+ 			 airoha_xpon_phy_rx_sync(priv),
+-			 airoha_xpon_phy_rx_sync(priv) == XPON_RX_SYNC_READY,
+ 			 airoha_xpon_phy_read(priv, XPON_RX_COUNTER_ENABLE),
+ 			 airoha_xpon_phy_read(priv, XPON_RX_COUNTER_CTRL),
+ 			 airoha_xpon_phy_read(priv, XPON_RX_COUNTER_CTRL2),
+@@ -580,6 +1102,19 @@ static void airoha_xpon_phy_dump(struct airoha_xpon_phy *priv,
+ 			 airoha_xpon_phy_read(priv, XPON_SERDES_BEN_CTRL),
+ 			 airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS),
+ 			 airoha_xpon_phy_read(priv, XPON_PMA_INT_ENABLE));
++
++	if (priv->soc->no_ext_preamble_reg && priv->scu) {
++		struct airoha_xpon_phy_scu_diag d;
++
++		airoha_xpon_phy_sample_scu_diag(priv, &d);
++		dev_info_ratelimited(priv->dev,
++			 "EN7523 SCU (%s): scu_ok=%u ctrl0=%#010x(%s) ctrl1=%#010x(bit2=%u) ssr3=%#010x fw=%u\n",
++			 stage, d.scu_valid, d.ctrl0,
++			 d.ctrl0 == EN7523_SCU_UNIMPL_SENTINEL ? "not decoded" :
++			 d.ctrl0 & ECONET_SCU_PHY_CTRL0_DIS ? "off" : "on",
++			 d.ctrl1, !!(d.ctrl1 & ECONET_SCU_PHY_CTRL1_DIS),
++			 d.ssr3, d.fw_ready);
++	}
+ }
+ 
+ static void
+@@ -592,6 +1127,26 @@ airoha_xpon_phy_set_tx_gpio(struct airoha_xpon_phy *priv, bool enable)
+ 	gpiod_set_value_cansleep(priv->tx_disable_gpio, !enable);
+ }
+ 
++static bool airoha_xpon_phy_tx_locked(struct airoha_xpon_phy *priv)
++{
++	/* pairs with the barriers after either flag is set */
++	smp_mb();
++	return READ_ONCE(priv->rogue) || READ_ONCE(priv->tx_shut);
++}
++
++/* For .shutdown: from here on nothing switches the transmitter on again. */
++void airoha_xpon_phy_shut_tx(struct phy *phy)
++{
++	struct airoha_xpon_phy *priv = phy ? phy_get_drvdata(phy) : NULL;
++
++	if (!priv)
++		return;
++	WRITE_ONCE(priv->tx_shut, true);
++	smp_mb();	/* pairs with airoha_xpon_phy_tx_locked() */
++	airoha_xpon_phy_set_tx_gpio(priv, false);
++}
++EXPORT_SYMBOL_GPL(airoha_xpon_phy_shut_tx);
++
+ int airoha_xpon_phy_set_tx_enable(struct phy *phy, bool enable)
+ {
+ 	struct airoha_xpon_phy *priv;
+@@ -603,7 +1158,20 @@ int airoha_xpon_phy_set_tx_enable(struct phy *phy, bool enable)
+ 	if (!priv)
+ 		return -ENODEV;
+ 
++	if (enable && airoha_xpon_phy_tx_locked(priv)) {
++		dev_err_ratelimited(priv->dev, "transmitter stays off: %s\n",
++				    READ_ONCE(priv->rogue) ?
++				    "it sent light outside a burst" :
++				    "the system goes down");
++		return -EACCES;
++	}
++
+ 	airoha_xpon_phy_set_tx_gpio(priv, enable);
++	/* It may have been locked in the meantime. */
++	if (enable && airoha_xpon_phy_tx_locked(priv)) {
++		airoha_xpon_phy_set_tx_gpio(priv, false);
++		return -EACCES;
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_tx_enable);
+@@ -618,11 +1186,112 @@ airoha_xpon_phy_set_vcc_enabled(struct airoha_xpon_phy *priv, bool enable)
+ 	gpiod_set_value_cansleep(priv->vcc_disable_gpio, !enable);
+ }
+ 
+-static int airoha_xpon_phy_reset(struct phy *phy)
++/* The interrupt handler must not touch a PHY that is stopped or in reset. */
++static void airoha_xpon_phy_irq_stop_locked(struct airoha_xpon_phy *priv)
++{
++	if (!priv->irq_on)
++		return;
++
++	disable_irq(priv->irq);
++	priv->irq_on = false;
++	/* The handler may have switched the line off itself. */
++	if (priv->irq_held) {
++		priv->irq_held = false;
++		enable_irq(priv->irq);
++	}
++}
++
++static void airoha_xpon_phy_irq_start_locked(struct airoha_xpon_phy *priv)
++{
++	u32 pma = 0;
++
++	if (priv->irq <= 0 || priv->irq_on)
++		return;
++
++	if (en7523_rogue_ns && !priv->rogue) {
++		airoha_xpon_phy_rmw(priv, XPON_PMA_ROGUE_LENGTH,
++				    XPON_PMA_ROGUE_LENGTH_MASK,
++				    min(en7523_rogue_ns / 4,
++					XPON_PMA_ROGUE_LENGTH_MASK));
++		airoha_xpon_phy_rmw(priv, XPON_PMA_ROGUE_CTRL,
++				    XPON_PMA_ROGUE_ENABLE,
++				    XPON_PMA_ROGUE_ENABLE);
++		pma = XPON_PMA_INT_ROGUE;
++	}
++
++	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, 0xff);
++	airoha_xpon_phy_write(priv, XPON_PMA_INT_STATUS_CLR, 0xfe);
++	airoha_xpon_phy_write(priv, XPON_INT_ENABLE,
++			      XPON_INT_LOST | XPON_INT_READY);
++	airoha_xpon_phy_write(priv, XPON_PMA_INT_ENABLE, pma);
++
++	priv->irq_count = 0;
++	priv->irq_window = jiffies;
++	priv->irq_on = true;
++	enable_irq(priv->irq);
++}
++
++static irqreturn_t airoha_xpon_phy_isr(int irq, void *data)
++{
++	struct airoha_xpon_phy *priv = data;
++	u32 status, pma;
++
++	status = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
++	pma = airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS);
++	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, status);
++	airoha_xpon_phy_write(priv, XPON_PMA_INT_STATUS_CLR, pma);
++
++	if (time_after(jiffies, priv->irq_window + HZ)) {
++		priv->irq_window = jiffies;
++		priv->irq_count = 0;
++	}
++	if (++priv->irq_count > XPON_IRQ_LIMIT) {
++		/* A stuck source or a very bad line: poll for a while. */
++		disable_irq_nosync(priv->irq);
++		WRITE_ONCE(priv->irq_held, true);
++		dev_warn_ratelimited(priv->dev,
++				     "too many xPON PHY interrupts (status %#x/%#x), polling\n",
++				     status, pma);
++	}
++
++	if ((pma & XPON_PMA_INT_ROGUE) && en7523_rogue_ns &&
++	    !READ_ONCE(priv->rogue)) {
++		WRITE_ONCE(priv->rogue, true);
++		smp_mb();	/* pairs with airoha_xpon_phy_tx_locked() */
++		if (priv->tx_disable_gpio &&
++		    !gpiod_cansleep(priv->tx_disable_gpio))
++			gpiod_set_value(priv->tx_disable_gpio, 1);
++		airoha_xpon_phy_rmw(priv, XPON_PMA_ROGUE_CTRL,
++				    XPON_PMA_ROGUE_ENABLE, 0);
++		dev_crit(priv->dev,
++			 "light outside a burst: transmitter off until the driver is loaded again\n");
++		/* For a GPIO that cannot be set from here. */
++		mod_delayed_work(system_wq, &priv->ready_work, 0);
++		airoha_xpon_phy_notify(priv, AIROHA_XPON_PHY_EVENT_ROGUE);
++	}
++
++	if (status & XPON_INT_LOST) {
++		set_bit(XPON_PHY_LINK_LOST, &priv->flags);
++		mod_delayed_work(system_wq, &priv->ready_work,
++				 msecs_to_jiffies(XPON_LOST_RECOVERY_MS));
++		airoha_xpon_phy_notify(priv, AIROHA_XPON_PHY_EVENT_LINK);
++	}
++	/* Ready together with both loss bits is not a lock. */
++	if ((status & XPON_INT_READY) &&
++	    (status & (XPON_INT_LOS | XPON_INT_ILLEGAL)) !=
++	    (XPON_INT_LOS | XPON_INT_ILLEGAL))
++		mod_delayed_work(system_wq, &priv->ready_work, 0);
++
++	return status || pma ? IRQ_HANDLED : IRQ_NONE;
++}
++
++static int airoha_xpon_phy_reset_locked(struct airoha_xpon_phy *priv)
+ {
+-	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
+ 	int ret;
+ 
++	WRITE_ONCE(priv->powered, false);
++	priv->ext_preamble_mmio_verified = false;
++	airoha_xpon_phy_irq_stop_locked(priv);
+ 	dev_info(priv->dev, "asserting xPON PHY reset\n");
+ 	ret = reset_control_assert(priv->reset);
+ 	if (ret)
+@@ -641,17 +1310,28 @@ static int airoha_xpon_phy_reset(struct phy *phy)
+ 	return 0;
+ }
+ 
+-static int airoha_xpon_phy_init(struct phy *phy)
++static int airoha_xpon_phy_reset(struct phy *phy)
+ {
+ 	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
+ 	int ret;
+ 
+-	ret = airoha_xpon_phy_reset(phy);
+-	if (ret)
+-		return ret;
++	mutex_lock(&priv->lifecycle_lock);
++	ret = airoha_xpon_phy_reset_locked(priv);
++	mutex_unlock(&priv->lifecycle_lock);
++	return ret;
++}
+ 
+-	priv->initialized = true;
+-	return 0;
++static int airoha_xpon_phy_init(struct phy *phy)
++{
++	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
++	int ret;
++
++	mutex_lock(&priv->lifecycle_lock);
++	ret = airoha_xpon_phy_reset_locked(priv);
++	if (!ret)
++		priv->initialized = true;
++	mutex_unlock(&priv->lifecycle_lock);
++	return ret;
+ }
+ 
+ static int airoha_xpon_phy_exit(struct phy *phy)
+@@ -659,12 +1339,21 @@ static int airoha_xpon_phy_exit(struct phy *phy)
+ 	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
+ 	int ret;
+ 
++	mutex_lock(&priv->lifecycle_lock);
+ 	WRITE_ONCE(priv->powered, false);
+-	cancel_delayed_work_sync(&priv->ready_work);
+ 	priv->ready_reported = false;
+ 	priv->initialized = false;
++	priv->ext_preamble_mmio_verified = false;
++	airoha_xpon_phy_irq_stop_locked(priv);
++	mutex_unlock(&priv->lifecycle_lock);
++
++	/* Cancel delayed work outside lifecycle_lock to prevent AB-BA deadlock. */
++	cancel_delayed_work_sync(&priv->ready_work);
+ 
++	mutex_lock(&priv->lifecycle_lock);
+ 	ret = reset_control_assert(priv->reset);
++	mutex_unlock(&priv->lifecycle_lock);
++
+ 	if (ret)
+ 		dev_warn(priv->dev, "failed to assert xPON PHY reset: %d\n",
+ 			 ret);
+@@ -692,24 +1381,93 @@ static int airoha_xpon_phy_set_mode(struct phy *phy, enum phy_mode mode,
+ 	return 0;
+ }
+ 
++static void
++econet_xpon_phy_counter_clear(struct airoha_xpon_phy *priv, u32 mask)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->counter_lock, flags);
++	/*
++	 * EcoNet 1G phy_counter_clear().  The RX counter clear register is a
++	 * command register: the vendor writes one command at a time rather than
++	 * ORing them together.
++	 */
++	if (mask & ECONET_XPON_COUNTER_CLEAR_RX0)
++		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(1));
++	if (mask & ECONET_XPON_COUNTER_CLEAR_RX1)
++		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(3));
++	if (mask & ECONET_XPON_COUNTER_CLEAR_RX2)
++		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(5));
++	if (mask & ECONET_XPON_COUNTER_CLEAR_GPON_TX)
++		airoha_xpon_phy_rmw(priv, XPON_GPON_TX_COUNTER_CTRL, BIT(2),
++				    BIT(2));
++	if (mask & ECONET_XPON_COUNTER_CLEAR_RX3)
++		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL2, BIT(4));
++	spin_unlock_irqrestore(&priv->counter_lock, flags);
++}
++
++static void
++econet_xpon_phy_counter_init(struct airoha_xpon_phy *priv)
++{
++	u32 val;
++
++	/* Match phy_cnt_enable(1, 1, 1), including its initial clear. */
++	val = airoha_xpon_phy_read(priv, XPON_RX_COUNTER_ENABLE);
++	val &= ~ECONET_XPON_COUNTER_ENABLE_MASK;
++	val |= ECONET_XPON_COUNTER_ENABLE_MASK;
++	udelay(1);
++	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_ENABLE, val);
++	econet_xpon_phy_counter_clear(priv,
++				      ECONET_XPON_COUNTER_ENABLE_MASK);
++}
++
++/* Drop events of the bring-up, then tell the hardware that it is complete. */
++static void airoha_xpon_phy_pma_done(struct airoha_xpon_phy *priv)
++{
++	u32 val;
++
++	val = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
++	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, val);
++	val = airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS);
++	airoha_xpon_phy_write(priv, XPON_PMA_INT_STATUS_CLR, val);
++	airoha_xpon_phy_write(priv, XPON_INT_ENABLE, 0);
++	airoha_xpon_phy_write(priv, XPON_PMA_INT_ENABLE, 0);
++
++	/* Match stock phy_mode_config(): assert FW_READY after bring-up. */
++	airoha_xpon_phy_rmw(priv, XPON_PHYFWREADY, XPON_PHYFWREADY_READY,
++			    XPON_PHYFWREADY_READY);
++}
++
+ static int
+ airoha_xpon_phy_configure_integrated_pma(struct airoha_xpon_phy *priv)
+ {
++	bool is_gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON;
+ 	u32 val;
+ 
++	/* Match stock phy_mode_config(): clear FW_READY while reconfiguring. */
++	airoha_xpon_phy_rmw(priv, XPON_PHYFWREADY, XPON_PHYFWREADY_READY, 0);
++
+ 	airoha_xpon_phy_write(priv, XPON_RX_CTRL0, 0x18001722);
+ 	airoha_xpon_phy_rmw(priv, XPON_PHYSET10, XPON_PHYSET10_GPON,
+-			    priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ?
+-			     XPON_PHYSET10_GPON : 0);
++			    is_gpon ? XPON_PHYSET10_GPON : 0);
+ 	udelay(1);
+ 
++	/*
++	 * Match stock GW040-NS phy.ko :: Mode_Config_7523() for GPON:
++	 * write 0x300c and 0x4600 right before 0x4608/0x4530, and do NOT
++	 * touch non-stock NCPO/LCPLL/K-band registers or re-assert CTRL0[28].
++	 */
++	if (is_gpon) {
++		airoha_xpon_phy_write(priv, XPON_ANALOG_CTRL3, 0x00fd0280);
++		airoha_xpon_phy_write(priv, XPON_FREQ_CTRL0, 0x11c42012);
++	}
++
+ 	airoha_xpon_phy_write(priv, XPON_FREQ_CTRL, 0x54101801);
+ 	airoha_xpon_phy_write(priv, XPON_CDR_CTRL, 0x00380013);
+ 	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL0, BIT(0), BIT(0));
+ 	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL19, GENMASK(15, 0),
+-			    priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ?
+-			     0x0b02 : 0x0502);
+-	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL5, GENMASK(25, 16),
++			    is_gpon ? 0x0b02 : 0x0502);
++	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL5, GENMASK(31, 16),
+ 			    0x03f00000);
+ 	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL13, BIT(0), BIT(0));
+ 	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL12, BIT(16), BIT(16));
+@@ -759,23 +1517,219 @@ airoha_xpon_phy_configure_integrated_pma(struct airoha_xpon_phy *priv)
+ 	airoha_xpon_phy_write(priv, XPON_PHYSET3, val & ~BIT(2));
+ 	mdelay(1);
+ 
+-	val = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
+-	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, val);
+-	val = airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS);
+-	airoha_xpon_phy_write(priv, XPON_PMA_INT_STATUS_CLR, val);
+-	airoha_xpon_phy_write(priv, XPON_INT_ENABLE, 0);
+-	airoha_xpon_phy_write(priv, XPON_PMA_INT_ENABLE, 0);
++	airoha_xpon_phy_pma_done(priv);
+ 
+ 	return 0;
+ }
+ 
++static int airoha_en7523_xpon_phy_get_xtal(struct airoha_xpon_phy *priv)
++{
++	u32 val;
++	int ret;
++
++	if (!priv->chip_scu)
++		return dev_err_probe(priv->dev, -ENODEV,
++				     "airoha,chip-scu is needed to read the crystal strap\n");
++
++	ret = regmap_read(priv->chip_scu, EN7523_NP_SCU_XTAL_SEL, &val);
++	if (ret)
++		return dev_err_probe(priv->dev, ret,
++				     "failed to read the crystal strap\n");
++
++	priv->xtal_25m = val & EN7523_NP_SCU_XTAL_25M;
++
++	return 0;
++}
++
++/*
++ * Search the VCO band of the receiver. Only the 40 MHz crystal needs it. The
++ * search runs without light; its result shows up in the K-band status.
++ */
++static void airoha_en7523_xpon_phy_kband(struct airoha_xpon_phy *priv)
++{
++	u32 val;
++	int ret;
++
++	if (priv->xtal_25m)
++		return;
++
++	/* The oscillator has to follow its new value first. */
++	ret = readl_poll_timeout(priv->base + XPON_PMA_NCPO_STATUS, val,
++				 abs_diff(val, (u32)EN7523_GPON_NCPO_40M) <
++				 XPON_PMA_NCPO_TOLERANCE, 1000, 9000);
++	if (ret)
++		dev_warn(priv->dev, "EN7523 oscillator not locked: %#010x\n",
++			 val);
++
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL0, BIT(27), BIT(27));
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL2, BIT(21), 0);
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL2, BIT(21), BIT(21));
++	usleep_range(9000, 10000);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL2, BIT(21), 0);
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL0, BIT(27), 0);
++	usleep_range(5000, 6000);
++
++	airoha_xpon_phy_rmw(priv, XPON_ANALOG_CTRL4, BIT(10), BIT(10));
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL0, BIT(5), BIT(5));
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL0, BIT(6), BIT(6));
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL1, BIT(26), BIT(26));
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL1, BIT(27), BIT(27));
++	usleep_range(5000, 6000);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL1, BIT(27), 0);
++	usleep_range(1000, 1500);
++	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL1, BIT(26), 0);
++
++	val = airoha_xpon_phy_read(priv, XPON_PMA_KBAND_STATUS);
++	if (!(val & XPON_PMA_KBAND_DONE) || (val & XPON_PMA_KBAND_FAIL))
++		dev_warn(priv->dev, "EN7523 VCO band search failed: %#010x\n",
++			 val);
++	else
++		dev_dbg(priv->dev, "EN7523 VCO band %lu\n",
++			FIELD_GET(XPON_PMA_KBAND_BAND, val));
++
++	airoha_xpon_phy_rmw(priv, XPON_RX_KBAND_CTRL, GENMASK(27, 26), 0);
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_RX_KBAND_CTRL, GENMASK(27, 26),
++			    GENMASK(27, 26));
++}
++
++/*
++ * The PMA setup with programmed oscillators, as the vGP-42X6V1 needs it. The
++ * order matters: values first, then the LCPLL load pulse, the receiver and
++ * CDR resets, and the PLL and counter reset last.
++ */
++static int
++airoha_en7523_xpon_phy_configure_pma_ncpo(struct airoha_xpon_phy *priv)
++{
++	u32 ncpo, val;
++	int ret;
++
++	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
++		return dev_err_probe(priv->dev, -EOPNOTSUPP,
++				     "EN7523 PMA setup only known for GPON\n");
++
++	ret = airoha_en7523_xpon_phy_get_xtal(priv);
++	if (ret)
++		return ret;
++
++	ncpo = priv->xtal_25m ? EN7523_GPON_NCPO_25M : EN7523_GPON_NCPO_40M;
++	dev_info(priv->dev, "EN7523 PMA: %u MHz crystal, NCPO %#010x\n",
++		 priv->xtal_25m ? 25 : 40, ncpo);
++
++	airoha_xpon_phy_rmw(priv, XPON_PHYFWREADY, XPON_PHYFWREADY_READY, 0);
++
++	/* RX signal detect and burst enable polarity of the EN7571 */
++	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL0, BIT(29), BIT(29));
++	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL0, BIT(24), 0);
++
++	airoha_xpon_phy_rmw(priv, XPON_PMA_TDC_CFG, BIT(0), BIT(0));
++	airoha_xpon_phy_rmw(priv, XPON_PHYSET10, XPON_PHYSET10_GPON,
++			    XPON_PHYSET10_GPON);
++	udelay(1);
++
++	airoha_xpon_phy_write(priv, XPON_ANALOG_CTRL3, 0x00fd0280);
++	airoha_xpon_phy_write(priv, XPON_FREQ_CTRL0, 0x11c42012);
++	airoha_xpon_phy_write(priv, XPON_FREQ_CTRL, 0x54101801);
++	airoha_xpon_phy_write(priv, XPON_CDR_CTRL, 0x00380013);
++	if (!priv->xtal_25m) {
++		airoha_xpon_phy_write(priv, XPON_ANALOG_CTRL4, 0x001000f0);
++		airoha_xpon_phy_write(priv, XPON_KBAND_XTAL40, 0x00000020);
++	}
++	airoha_xpon_phy_write(priv, XPON_PMA_NCPO_TX, ncpo);
++	airoha_xpon_phy_write(priv, XPON_PMA_NCPO_RX, ncpo);
++	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL19, GENMASK(15, 0), 0x0b02);
++	airoha_xpon_phy_rmw(priv, XPON_PMA_TDC_CFG, GENMASK(11, 8), 2 << 8);
++	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL2, BIT(8), 0);
++	airoha_xpon_phy_write(priv, XPON_RX_CTRL0, 0x18001722);
++	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL5, GENMASK(31, 16),
++			    0x03f00000);
++	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL13, BIT(0), BIT(0));
++	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL12, BIT(16), BIT(16));
++	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL0, BIT(28), 0);
++	airoha_xpon_phy_write(priv, XPON_SERDES_CTRL18, 0x00000002);
++	if (!priv->xtal_25m)
++		airoha_xpon_phy_write(priv, XPON_PMA_LCPLL_CFG0, 0x00000304);
++	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL0, BIT(0), BIT(0));
++
++	airoha_xpon_phy_rmw(priv, XPON_PMA_LCPLL_TRIG, BIT(28), BIT(28));
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_PMA_LCPLL_TRIG, BIT(28), 0);
++	usleep_range(2000, 2500);
++
++	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL0, BIT(28), BIT(28));
++	usleep_range(1000, 1500);
++	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL0, BIT(30), BIT(30));
++	airoha_xpon_phy_rmw(priv, XPON_RX_MODE_CTRL, GENMASK(2, 0), 0x1);
++
++	airoha_xpon_phy_rmw(priv, XPON_SERDES_RESET,
++			    XPON_SERDES_RESET_RX | XPON_SERDES_RESET_CDR,
++			    XPON_SERDES_RESET_RX | XPON_SERDES_RESET_CDR);
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_SERDES_RESET, XPON_SERDES_RESET_RX, 0);
++	udelay(1);
++
++	val = airoha_xpon_phy_read(priv, XPON_PHYSET3);
++	airoha_xpon_phy_write(priv, XPON_PHYSET3,
++			      val | XPON_PHYSET3_PLL_RST |
++			       XPON_PHYSET3_COUNTER_RST);
++	usleep_range(1000, 1500);
++	airoha_xpon_phy_write(priv, XPON_PHYSET3, val);
++	airoha_xpon_phy_rmw(priv, XPON_PHYSET3, BIT(2), 0);
++
++	airoha_xpon_phy_write(priv, XPON_GPON_DELIMITER_GUARD,
++			      XPON_GPON_DELIMITER_DEFAULT);
++	airoha_xpon_phy_write(priv, XPON_TDCSET2, 0x00000002);
++	airoha_xpon_phy_write(priv, XPON_SETTING, XPON_SETTING_EN7571);
++
++	airoha_en7523_xpon_phy_kband(priv);
++	econet_xpon_phy_counter_init(priv);
++	econet_xpon_phy_counter_clear(priv, ECONET_XPON_COUNTER_CLEAR_GPON_TX);
++
++	airoha_xpon_phy_pma_done(priv);
++
++	return 0;
++}
++
++static bool airoha_en7523_xpon_phy_wants_ncpo(struct airoha_xpon_phy *priv)
++{
++	int param = READ_ONCE(en7523_pma_ncpo);
++
++	if (param >= 0)
++		return param;
++
++	return device_property_read_bool(priv->dev, "airoha,pma-ncpo");
++}
++
+ static int airoha_en7523_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ {
++	bool is_gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON;
++	u32 pre_c0 = 0, pre_c1 = 0, pre_ssr3 = 0, pre_iomux = 0;
++	u32 post_c0 = 0, post_c1 = 0, post_ssr3 = 0, post_iomux = 0;
+ 	u32 mode;
+ 	int ret;
+ 
+-	mode = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ?
+-		EN7523_SCU_WAN_MODE_GPON : EN7523_SCU_WAN_MODE_EPON;
++	mode = is_gpon ? EN7523_SCU_WAN_MODE_GPON : EN7523_SCU_WAN_MODE_EPON;
++
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &pre_c0);
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &pre_c1);
++	regmap_read(priv->scu, EN7523_SCU_SSR3, &pre_ssr3);
++	if (priv->chip_scu)
++		regmap_read(priv->chip_scu, EN7523_SCU_IOMUX_CTRL_3, &pre_iomux);
++
++	/* Ensure PON SerDes MUX is in GPON/xPON mode (SSR3[14:13] = 0), not SGMII. */
++	ret = regmap_update_bits(priv->scu, EN7523_SCU_SSR3,
++				 EN7523_SCU_SSR3_PON_MODE,
++				 EN7523_SCU_SSR3_PON_GPON);
++	if (ret)
++		return dev_err_probe(priv->dev, ret,
++				     "failed to select xPON SSR3 mode\n");
+ 
+ 	ret = regmap_update_bits(priv->scu, EN7523_SCU_WAN_CONF,
+ 				 EN7523_SCU_WAN_MODE_MASK, mode);
+@@ -783,54 +1737,67 @@ static int airoha_en7523_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ 		return dev_err_probe(priv->dev, ret,
+ 				     "failed to select xPON WAN mode\n");
+ 
+-	ret = regmap_update_bits(priv->scu, EN7523_SCU_IOMUX_CTRL_3,
+-				 EN7523_SCU_IOMUX_PON_EN,
+-				 EN7523_SCU_IOMUX_PON_EN);
++	/*
++	 * Match stock GW040-NS phy.ko :: pon_phy_scu_reset_init():
++	 *   SET_SCU_RST_ACC_CHK_BMA (0x1fb0092c) &= ~BIT(2)
++	 *   SET_GPIO_SSR            (0x1fb00860) &= ~BIT(10)
++	 */
++	ret = regmap_clear_bits(priv->scu, ECONET_SCU_PHY_CTRL1,
++				ECONET_SCU_PHY_CTRL1_DIS);
+ 	if (ret)
+ 		return dev_err_probe(priv->dev, ret,
+-				     "failed to enable xPON I/O mux\n");
++				     "failed to clear EN7523 SCU PHY_CTRL1\n");
++
++	/* Two boards read the sentinel here: no register, nothing to clear. */
++	if (pre_c0 != EN7523_SCU_UNIMPL_SENTINEL) {
++		ret = regmap_clear_bits(priv->scu, ECONET_SCU_PHY_CTRL0,
++					ECONET_SCU_PHY_CTRL0_DIS);
++		if (ret)
++			return dev_err_probe(priv->dev, ret,
++					     "failed to clear EN7523 SCU PHY_CTRL0\n");
++	}
+ 
+-	return airoha_xpon_phy_configure_integrated_pma(priv);
+-}
++	/*
++	 * IOMUX_CTRL_3 (0x218) lives in NP-SCU (0x1fa20000), NOT SCU (0x1fb00000).
++	 */
++	if (priv->chip_scu) {
++		ret = regmap_update_bits(priv->chip_scu, EN7523_SCU_IOMUX_CTRL_3,
++					 EN7523_SCU_IOMUX_PON_EN,
++					 EN7523_SCU_IOMUX_PON_EN);
++		if (ret)
++			return dev_err_probe(priv->dev, ret,
++					     "failed to enable NP-SCU PON IOMUX\n");
++		regmap_read(priv->chip_scu, EN7523_SCU_IOMUX_CTRL_3, &post_iomux);
++	}
+ 
+-static void
+-econet_xpon_phy_counter_clear(struct airoha_xpon_phy *priv, u32 mask)
+-{
+-	unsigned long flags;
++	priv->pma_ncpo = airoha_en7523_xpon_phy_wants_ncpo(priv);
++	priv->recovery_failures = 0;
++	priv->was_ready = false;
+ 
+-	spin_lock_irqsave(&priv->counter_lock, flags);
+ 	/*
+-	 * EcoNet 1G phy_counter_clear().  The RX counter clear register is a
+-	 * command register: the vendor writes one command at a time rather than
+-	 * ORing them together.
++	 * Without programmed oscillators:
++	 * run the exact stock GW040-NS Mode_Config_7523() + pon_phy_scu_reset_init()
++	 * sequence. Do NOT re-assert XPON_PMA_CTRL0 BIT(28) or run non-stock
++	 * LCPLL/NCPO/K-band writes: stock GW040-NS clears CTRL0[28] (0x60000000)
++	 * and never touches 0x4128/0x4130/0x4134/0x4148/0x4614..0x4620 during init.
+ 	 */
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_RX0)
+-		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(1));
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_RX1)
+-		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(3));
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_RX2)
+-		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(5));
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_GPON_TX)
+-		airoha_xpon_phy_rmw(priv, XPON_GPON_TX_COUNTER_CTRL, BIT(2),
+-				    BIT(2));
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_RX3)
+-		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL2, BIT(4));
+-	spin_unlock_irqrestore(&priv->counter_lock, flags);
+-}
++	if (priv->pma_ncpo)
++		ret = airoha_en7523_xpon_phy_configure_pma_ncpo(priv);
++	else
++		ret = airoha_xpon_phy_configure_integrated_pma(priv);
+ 
+-static void
+-econet_xpon_phy_counter_init(struct airoha_xpon_phy *priv)
+-{
+-	u32 val;
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &post_c0);
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &post_c1);
++	regmap_read(priv->scu, EN7523_SCU_SSR3, &post_ssr3);
+ 
+-	/* Match phy_cnt_enable(1, 1, 1), including its initial clear. */
+-	val = airoha_xpon_phy_read(priv, XPON_RX_COUNTER_ENABLE);
+-	val &= ~ECONET_XPON_COUNTER_ENABLE_MASK;
+-	val |= ECONET_XPON_COUNTER_ENABLE_MASK;
+-	udelay(1);
+-	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_ENABLE, val);
+-	econet_xpon_phy_counter_clear(priv,
+-				      ECONET_XPON_COUNTER_ENABLE_MASK);
++	dev_info_ratelimited(priv->dev,
++		"EN7523 SCU configure: bootloader(ctrl0=%#010x%s ctrl1=%#010x ssr3=%#010x iomux=%#010x) now(ctrl0=%#010x ctrl1=%#010x ssr3=%#010x iomux=%#010x fw=%u ret=%d)\n",
++		pre_c0, pre_c0 == EN7523_SCU_UNIMPL_SENTINEL ? ",not decoded" : "",
++		pre_c1, pre_ssr3, pre_iomux,
++		post_c0, post_c1, post_ssr3, post_iomux,
++		airoha_xpon_phy_fw_ready(priv), ret);
++
++	return ret;
+ }
+ 
+ static int airoha_en7528_xpon_phy_configure(struct airoha_xpon_phy *priv)
+@@ -1045,9 +2012,43 @@ static int airoha_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ 	return priv->soc->configure(priv);
+ }
+ 
+-static void airoha_xpon_phy_complete_ready(struct airoha_xpon_phy *priv)
++/*
++ * The receiver has locked: retrigger the TDC until its code is in the upper
++ * part of the range, then restart the clocking of the PON system block.
++ */
++static void airoha_en7523_xpon_phy_settle_tdc(struct airoha_xpon_phy *priv)
+ {
+-	if (priv->soc->has_integrated_pma) {
++	unsigned int code, try;
++
++	for (try = 0; try < XPON_PMA_TDC_TRIES; try++) {
++		airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL8, BIT(0), 0);
++		udelay(1);
++		airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL8, BIT(0), BIT(0));
++		usleep_range(1000, 1500);
++		code = FIELD_GET(XPON_PMA_TDC_CODE,
++				 airoha_xpon_phy_read(priv, XPON_PMA_TDC_STATUS));
++		if (code >= XPON_PMA_TDC_CODE_GOOD)
++			break;
++	}
++	if (try == XPON_PMA_TDC_TRIES)
++		dev_warn(priv->dev, "EN7523 TDC did not settle: code %u\n",
++			 code);
++	usleep_range(3000, 3500);
++
++	airoha_xpon_phy_rmw(priv, XPON_RX_KBAND_CTRL, BIT(8), 0);
++	udelay(1);
++	airoha_xpon_phy_rmw(priv, XPON_RX_KBAND_CTRL, BIT(8), BIT(8));
++	usleep_range(1000, 1500);
++}
++
++static void airoha_xpon_phy_complete_ready_locked(struct airoha_xpon_phy *priv)
++{
++	priv->was_ready = true;
++	priv->recovery_failures = 0;
++
++	if (priv->pma_ncpo) {
++		airoha_en7523_xpon_phy_settle_tdc(priv);
++	} else if (priv->soc->has_integrated_pma) {
+ 		/* EN7523 phy_ready_handler() retriggers PMA_CTRL8 bit 0. */
+ 		airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL8, BIT(0), 0);
+ 		udelay(1);
+@@ -1055,8 +2056,63 @@ static void airoha_xpon_phy_complete_ready(struct airoha_xpon_phy *priv)
+ 		mdelay(1);
+ 	}
+ 
+-	priv->ready_reported = true;
+-	airoha_xpon_phy_dump(priv, "xPON PHY ready");
++	WRITE_ONCE(priv->ready_reported, true);
++	/* The registers once; a bad line may come and go many times a second. */
++	if (!priv->ready_dumped)
++		airoha_xpon_phy_dump_locked(priv, "xPON PHY ready");
++	else
++		dev_info_ratelimited(priv->dev, "xPON PHY ready\n");
++	priv->ready_dumped = true;
++}
++
++/*
++ * One line a minute: a fibre can stay out for days, and a receiver without a
++ * signal goes back and forth between the states all the time.
++ */
++static void airoha_xpon_phy_report_wait_locked(struct airoha_xpon_phy *priv,
++					       u32 sta1)
++{
++	bool pma = priv->soc->has_integrated_pma;
++
++	if (sta1 != priv->last_sta1)
++		priv->sta1_changes++;
++	priv->last_sta1 = sta1;
++	if (time_before(jiffies, priv->last_report + 60 * HZ))
++		return;
++	priv->last_report = jiffies;
++
++	dev_info(priv->dev,
++		 "xPON PHY wait: state=%lu sta1=%#010x fw=%u int=%#010x pma_int=%#010x ctrl0=%#010x serdes0=%#010x changes=%u\n",
++		 FIELD_GET(XPON_PHYSTA1_STATE_MASK, sta1), sta1,
++		 airoha_xpon_phy_fw_ready(priv),
++		 airoha_xpon_phy_read(priv, XPON_INT_STATUS),
++		 pma ? airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS) : 0,
++		 pma ? airoha_xpon_phy_read(priv, XPON_PMA_CTRL0) : 0,
++		 pma ? airoha_xpon_phy_read(priv, XPON_SERDES_CTRL0) : 0,
++		 priv->sta1_changes);
++	priv->sta1_changes = 0;
++}
++
++/* The receiver does not lock although there may be light: restart it. */
++static void airoha_xpon_phy_recover_locked(struct airoha_xpon_phy *priv)
++{
++	u32 val;
++
++	val = airoha_xpon_phy_read(priv, XPON_PHYSET3);
++	airoha_xpon_phy_write(priv, XPON_PHYSET3,
++			      val | XPON_PHYSET3_PLL_RST |
++			       XPON_PHYSET3_COUNTER_RST);
++	mdelay(1);
++	airoha_xpon_phy_write(priv, XPON_PHYSET3, val);
++	dev_dbg(priv->dev, "reset RX PLL while LOS=0 and PHY_READY=0\n");
++
++	/* The band may be wrong: search it again. */
++	if (priv->pma_ncpo &&
++	    (!priv->was_ready ||
++	     ++priv->recovery_failures >= XPON_KBAND_AFTER_FAILURES)) {
++		priv->recovery_failures = 0;
++		airoha_en7523_xpon_phy_kband(priv);
++	}
+ }
+ 
+ static void airoha_xpon_phy_ready_work(struct work_struct *work)
+@@ -1064,44 +2120,85 @@ static void airoha_xpon_phy_ready_work(struct work_struct *work)
+ 	struct airoha_xpon_phy *priv =
+ 		container_of(to_delayed_work(work),
+ 			     struct airoha_xpon_phy, ready_work);
+-	u32 state, val;
++	unsigned long delay = msecs_to_jiffies(XPON_READY_RECOVERY_MS);
++	bool was_reported, changed = false;
++	u32 sta1, state;
+ 
+-	if (!READ_ONCE(priv->powered))
++	mutex_lock(&priv->lifecycle_lock);
++	if (!READ_ONCE(priv->powered)) {
++		mutex_unlock(&priv->lifecycle_lock);
+ 		return;
++	}
++
++	if (priv->irq_on && READ_ONCE(priv->irq_held)) {
++		priv->irq_held = false;
++		priv->irq_count = 0;
++		enable_irq(priv->irq);
++	}
++
++	if (READ_ONCE(priv->rogue))
++		airoha_xpon_phy_set_tx_gpio(priv, false);
++
++	was_reported = priv->ready_reported;
++	if (test_bit(XPON_PHY_LINK_LOST, &priv->flags)) {
++		/* However short the loss was, the receiver starts over. */
++		WRITE_ONCE(priv->ready_reported, false);
++		clear_bit_unlock(XPON_PHY_LINK_LOST, &priv->flags);
++	}
++
++	sta1 = airoha_xpon_phy_read(priv, XPON_PHYSTA1);
++	state = FIELD_GET(XPON_PHYSTA1_STATE_MASK, sta1);
+ 
+-	state = airoha_xpon_phy_state(priv);
+ 	if (state == XPON_PHYSTA1_READY) {
+-		if (!priv->ready_reported)
+-			airoha_xpon_phy_complete_ready(priv);
++		if (!priv->ready_reported) {
++			airoha_xpon_phy_complete_ready_locked(priv);
++			changed = true;
++		}
+ 	} else {
+-		if (priv->ready_reported) {
+-			priv->ready_reported = false;
+-			dev_info(priv->dev,
+-				 "xPON PHY lost synchronization: state=%u los=%u\n",
+-				 state, airoha_xpon_phy_los(priv));
++		airoha_xpon_phy_report_wait_locked(priv, sta1);
++		if (was_reported) {
++			WRITE_ONCE(priv->ready_reported, false);
++			changed = true;
++			priv->next_recovery = jiffies +
++				msecs_to_jiffies(XPON_LOST_RECOVERY_MS);
++			dev_info_ratelimited(priv->dev,
++					     "xPON PHY lost synchronization: state=%u los=%u\n",
++					     state, airoha_xpon_phy_los(priv));
+ 		}
+ 
+ 		/*
+-		 * Match vendor phy_ready_recover_expires(): while the receiver is
+-		 * in state 2 and LOS is deasserted, pulse the RX PLL/counter reset.
+-		 * With LOS asserted, leave the PHY powered and simply wait.
++		 * On EN7523 (no_fec_status_reg), airoha_xpon_phy_los() is
++		 * derived from !PHY_READY so !los would always be false while
++		 * syncing; allow periodic RX PLL/counter reset in SYNCING state.
++		 *
++		 * A receiver without a signal is also seen in state 0. The
++		 * vendor restarts it whatever the state is, as long as it is
++		 * not ready.
+ 		 */
+-		if (state == XPON_PHYSTA1_SYNCING &&
+-		    !airoha_xpon_phy_los(priv)) {
+-			val = airoha_xpon_phy_read(priv, XPON_PHYSET3);
+-			airoha_xpon_phy_write(priv, XPON_PHYSET3,
+-					      val | XPON_PHYSET3_PLL_RST |
+-					       XPON_PHYSET3_COUNTER_RST);
+-			mdelay(1);
+-			airoha_xpon_phy_write(priv, XPON_PHYSET3, val);
+-			dev_dbg(priv->dev,
+-				"reset RX PLL while LOS=0 and PHY_READY=0\n");
++		if ((state == XPON_PHYSTA1_SYNCING || priv->pma_ncpo) &&
++		    (priv->soc->no_fec_status_reg ||
++		     !airoha_xpon_phy_los(priv)) &&
++		    (!priv->pma_ncpo ||
++		     time_after_eq(jiffies, priv->next_recovery))) {
++			airoha_xpon_phy_recover_locked(priv);
++			priv->next_recovery = jiffies + delay;
+ 		}
+ 	}
+ 
++	if (priv->pma_ncpo) {
++		delay = msecs_to_jiffies(XPON_READY_POLL_MS);
++		if (state != XPON_PHYSTA1_READY &&
++		    time_before(priv->next_recovery, jiffies + delay))
++			delay = max_t(long, 1, priv->next_recovery - jiffies);
++	}
++	mutex_unlock(&priv->lifecycle_lock);
++
++	if (changed)
++		airoha_xpon_phy_notify(priv, AIROHA_XPON_PHY_EVENT_LINK);
++
++	/* Does nothing when the interrupt has already asked for a run. */
+ 	if (READ_ONCE(priv->powered))
+-		mod_delayed_work(system_wq, &priv->ready_work,
+-				 msecs_to_jiffies(XPON_READY_RECOVERY_MS));
++		queue_delayed_work(system_wq, &priv->ready_work, delay);
+ }
+ 
+ static int airoha_xpon_phy_power_on(struct phy *phy)
+@@ -1110,8 +2207,11 @@ static int airoha_xpon_phy_power_on(struct phy *phy)
+ 	u32 state;
+ 	int ret;
+ 
+-	if (!priv->initialized)
++	mutex_lock(&priv->lifecycle_lock);
++	if (!priv->initialized) {
++		mutex_unlock(&priv->lifecycle_lock);
+ 		return -EINVAL;
++	}
+ 
+ 	/*
+ 	 * Vendor phy_mode_config() asserts TX_DISABLE while switching GPON/
+@@ -1126,19 +2226,33 @@ static int airoha_xpon_phy_power_on(struct phy *phy)
+ 		 priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ?
+ 		 "GPON" : "EPON");
+ 
++	priv->ext_preamble_mmio_verified = false;
+ 	ret = airoha_xpon_phy_configure(priv);
+ 	if (ret)
+ 		goto err_power;
+ 
+-	airoha_xpon_phy_set_tx_gpio(priv, true);
++	/*
++	 * GPON-01 (R10): do NOT release TX_DISABLE here. Keep the optical
++	 * transmitter gated throughout phy_power_on(); it is released only by
++	 * the centralized airoha_xpon_tx_enable() path (which drives
++	 * airoha_xpon_phy_set_tx_enable(true) last) after the MAC, PHY and
++	 * optical-frontend calibration/safety checks have all passed.
++	 */
+ 
+-	WRITE_ONCE(priv->powered, true);
+ 	priv->ready_reported = false;
+-	airoha_xpon_phy_dump(priv, "xPON PHY configured");
++	clear_bit(XPON_PHY_LINK_LOST, &priv->flags);
++	priv->last_sta1 = 0;
++	priv->sta1_changes = 0;
++	priv->last_report = jiffies - 60 * HZ;
++	priv->ready_dumped = false;
++	priv->next_recovery = jiffies +
++		msecs_to_jiffies(XPON_READY_RECOVERY_MS);
++	WRITE_ONCE(priv->powered, true);
++	airoha_xpon_phy_dump_locked(priv, "xPON PHY configured");
+ 
+ 	state = airoha_xpon_phy_state(priv);
+ 	if (state == XPON_PHYSTA1_READY) {
+-		airoha_xpon_phy_complete_ready(priv);
++		airoha_xpon_phy_complete_ready_locked(priv);
+ 	} else if (airoha_xpon_phy_los(priv)) {
+ 		dev_info(priv->dev,
+ 			 "xPON PHY started without optical signal; waiting for fiber (state=%u)\n",
+@@ -1148,18 +2262,23 @@ static int airoha_xpon_phy_power_on(struct phy *phy)
+ 			 "xPON PHY started asynchronously; waiting for PHY_READY (state=%u)\n",
+ 			 state);
+ 	}
++	airoha_xpon_phy_irq_start_locked(priv);
++	mutex_unlock(&priv->lifecycle_lock);
+ 
+ 	/*
+ 	 * Absence of light is a link condition, not a power-on failure.
+ 	 * Keep the digital PHY configured and monitor/recover it periodically.
+ 	 */
+-	mod_delayed_work(system_wq, &priv->ready_work,
+-			 msecs_to_jiffies(XPON_READY_RECOVERY_MS));
++	queue_delayed_work(system_wq, &priv->ready_work,
++			   msecs_to_jiffies(priv->pma_ncpo ?
++					    XPON_READY_POLL_MS :
++					    XPON_READY_RECOVERY_MS));
+ 	return 0;
+ 
+ err_power:
+ 	airoha_xpon_phy_set_tx_gpio(priv, false);
+ 	airoha_xpon_phy_set_vcc_enabled(priv, false);
++	mutex_unlock(&priv->lifecycle_lock);
+ 	return ret;
+ }
+ 
+@@ -1167,13 +2286,22 @@ static int airoha_xpon_phy_power_off(struct phy *phy)
+ {
+ 	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
+ 
+-	if (!READ_ONCE(priv->powered))
++	mutex_lock(&priv->lifecycle_lock);
++	if (!READ_ONCE(priv->powered)) {
++		mutex_unlock(&priv->lifecycle_lock);
+ 		return 0;
++	}
+ 
+ 	WRITE_ONCE(priv->powered, false);
+-	cancel_delayed_work_sync(&priv->ready_work);
+ 	priv->ready_reported = false;
++	priv->ext_preamble_mmio_verified = false;
++	airoha_xpon_phy_irq_stop_locked(priv);
++	mutex_unlock(&priv->lifecycle_lock);
+ 
++	/* Cancel delayed work outside lifecycle_lock to prevent AB-BA deadlock. */
++	cancel_delayed_work_sync(&priv->ready_work);
++
++	mutex_lock(&priv->lifecycle_lock);
+ 	/* Block optical TX before quiescing the digital PHY. */
+ 	airoha_xpon_phy_set_tx_gpio(priv, false);
+ 
+@@ -1186,6 +2314,7 @@ static int airoha_xpon_phy_power_off(struct phy *phy)
+ 		airoha_xpon_phy_write(priv, XPON_PMA_INT_ENABLE, 0);
+ 
+ 	airoha_xpon_phy_set_vcc_enabled(priv, false);
++	mutex_unlock(&priv->lifecycle_lock);
+ 	dev_info(priv->dev, "xPON PHY powered off\n");
+ 	return 0;
+ }
+@@ -1233,6 +2362,7 @@ static int airoha_xpon_phy_probe(struct platform_device *pdev)
+ 	struct airoha_xpon_phy *priv;
+ 	struct resource *res;
+ 	struct phy *phy;
++	int ret;
+ 
+ 	soc = device_get_match_data(dev);
+ 	if (!soc)
+@@ -1246,7 +2376,9 @@ static int airoha_xpon_phy_probe(struct platform_device *pdev)
+ 	priv->soc = soc;
+ 	priv->submode = AIROHA_XPON_PHY_SUBMODE_GPON;
+ 	priv->trans_invert = airoha_xpon_phy_trans_invert(dev);
++	mutex_init(&priv->lifecycle_lock);
+ 	spin_lock_init(&priv->counter_lock);
++	spin_lock_init(&priv->event_lock);
+ 	INIT_DELAYED_WORK(&priv->ready_work, airoha_xpon_phy_ready_work);
+ 
+ 	/*
+@@ -1285,11 +2417,29 @@ static int airoha_xpon_phy_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(priv->scu),
+ 				     "failed to get SCU regmap\n");
+ 
++	priv->chip_scu = syscon_regmap_lookup_by_phandle(dev->of_node,
++							 "airoha,chip-scu");
++	if (IS_ERR(priv->chip_scu))
++		priv->chip_scu = NULL;
++
+ 	priv->reset = devm_reset_control_get_exclusive(dev, "phy");
+ 	if (IS_ERR(priv->reset))
+ 		return dev_err_probe(dev, PTR_ERR(priv->reset),
+ 				     "failed to get xPON PHY reset\n");
+ 
++	if (soc->has_integrated_pma) {
++		priv->irq = platform_get_irq_optional(pdev, 0);
++		if (priv->irq == -EPROBE_DEFER)
++			return priv->irq;
++	}
++	if (priv->irq > 0) {
++		ret = devm_request_irq(dev, priv->irq, airoha_xpon_phy_isr,
++				       IRQF_NO_AUTOEN, dev_name(dev), priv);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to request the PHY interrupt\n");
++	}
++
+ 	phy = devm_phy_create(dev, NULL, &airoha_xpon_phy_ops);
+ 	if (IS_ERR(phy))
+ 		return dev_err_probe(dev, PTR_ERR(phy),
+@@ -1320,10 +2470,15 @@ static const struct airoha_xpon_phy_soc_data econet_en751221_xpon_phy_data = {
+ 
+ static const struct airoha_xpon_phy_soc_data airoha_en7523_xpon_phy_data = {
+ 	.name = "EN7523",
++	.has_gpon_bip = true,
++	.has_gpon_counters = true,
+ 	.min_size = EN7523_XPON_PHY_MIN_SIZE,
+ 	.gpon_bit_delay_reg = XPON_GPON_TX_BIT_DELAY,
+ 	.gpon_bit_delay_mask = XPON_GPON_TX_BIT_DELAY_MASK,
+ 	.has_integrated_pma = true,
++	.manages_fw_ready = true,
++	.no_ext_preamble_reg = true,
++	.no_fec_status_reg = true,
+ 	.configure = airoha_en7523_xpon_phy_configure,
+ };
+ 
+@@ -1358,8 +2513,34 @@ static const struct of_device_id airoha_xpon_phy_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, airoha_xpon_phy_of_match);
+ 
++static void airoha_xpon_phy_shutdown(struct platform_device *pdev)
++{
++	struct airoha_xpon_phy *priv = platform_get_drvdata(pdev);
++
++	if (!priv)
++		return;
++	WRITE_ONCE(priv->tx_shut, true);
++	smp_mb();	/* pairs with airoha_xpon_phy_tx_locked() */
++	mutex_lock(&priv->lifecycle_lock);
++	WRITE_ONCE(priv->powered, false);
++	priv->initialized = false;
++	priv->ready_reported = false;
++	priv->ext_preamble_mmio_verified = false;
++	airoha_xpon_phy_irq_stop_locked(priv);
++	mutex_unlock(&priv->lifecycle_lock);
++
++	cancel_delayed_work_sync(&priv->ready_work);
++
++	mutex_lock(&priv->lifecycle_lock);
++	airoha_xpon_phy_set_tx_gpio(priv, false);
++	airoha_xpon_phy_set_vcc_enabled(priv, false);
++	mutex_unlock(&priv->lifecycle_lock);
++}
++
+ static struct platform_driver airoha_xpon_phy_driver = {
+ 	.probe = airoha_xpon_phy_probe,
++	.remove = airoha_xpon_phy_shutdown,
++	.shutdown = airoha_xpon_phy_shutdown,
+ 	.driver = {
+ 		.name = "airoha-xpon-phy",
+ 		.of_match_table = airoha_xpon_phy_of_match,
+diff --git a/include/linux/phy/phy-airoha-xpon.h b/include/linux/phy/phy-airoha-xpon.h
+index 6eb01a7..50421a6 100644
+--- a/include/linux/phy/phy-airoha-xpon.h
++++ b/include/linux/phy/phy-airoha-xpon.h
+@@ -24,7 +24,45 @@ enum airoha_xpon_phy_gpon_oper_state {
+ 	AIROHA_XPON_PHY_GPON_OPER_OPERATION = 3,
+ };
+ 
++/**
++ * struct airoha_xpon_phy_gpon_counters - downstream counters since the PHY start
++ * @frames: GTC frames
++ * @lof: losses of frame
++ * @fec_codewords: FEC codewords; stays 0 while the OLT sends without FEC
++ * @fec_corrected_bytes: corrected bytes
++ * @fec_corrected_codewords: codewords with corrected bytes
++ * @fec_uncorrectable_codewords: codewords beyond repair
++ * @fec_seconds: seconds with an uncorrectable codeword
++ */
++struct airoha_xpon_phy_gpon_counters {
++	u64 frames;
++	u32 lof;
++	u32 fec_codewords;
++	u32 fec_corrected_bytes;
++	u32 fec_corrected_codewords;
++	u32 fec_uncorrectable_codewords;
++	u32 fec_seconds;
++};
++
++/**
++ * enum airoha_xpon_phy_event - what an event handler is called for
++ * @AIROHA_XPON_PHY_EVENT_LINK: the link may have changed
++ * @AIROHA_XPON_PHY_EVENT_ROGUE: the transmitter sent light outside a burst and
++ *	is off
++ */
++enum airoha_xpon_phy_event {
++	AIROHA_XPON_PHY_EVENT_LINK,
++	AIROHA_XPON_PHY_EVENT_ROGUE,
++};
++
++typedef void (*airoha_xpon_phy_event_fn)(void *data,
++					 enum airoha_xpon_phy_event event);
++
++int airoha_xpon_phy_set_event_handler(struct phy *phy,
++				      airoha_xpon_phy_event_fn fn, void *data);
+ int airoha_xpon_phy_get_link_state(struct phy *phy, bool *ready, bool *los);
++int airoha_xpon_phy_get_gpon_counters(struct phy *phy,
++				      struct airoha_xpon_phy_gpon_counters *c);
+ /* EN751221: latch, read and clear the BIP error counter; atomic-safe. */
+ int airoha_xpon_phy_take_gpon_bip(struct phy *phy, u32 *count);
+ int airoha_xpon_phy_get_gpon_tx_counters(struct phy *phy,
+@@ -43,6 +81,7 @@ int airoha_xpon_phy_set_gpon_oper_state(
+ 	struct phy *phy, enum airoha_xpon_phy_gpon_oper_state state);
+ int airoha_xpon_phy_set_gpon_bit_delay(struct phy *phy, u8 delay);
+ int airoha_xpon_phy_set_tx_enable(struct phy *phy, bool enable);
++void airoha_xpon_phy_shut_tx(struct phy *phy);
+ int airoha_xpon_phy_set_tx_calibration_mode(struct phy *phy, bool enable);
+ 
+ #endif /* __LINUX_PHY_AIROHA_XPON_H */

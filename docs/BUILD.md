@@ -33,9 +33,12 @@ OpenWrt image for the EN7523 AX3000 router from this repository.
 ```bash
 git clone https://git.openwrt.org/openwrt/openwrt.git
 cd openwrt
+git checkout 3052766a83f1
 ```
 
-This project is built against the OpenWrt SNAPSHOT branch (kernel 6.18.x).
+This project is built against the OpenWrt SNAPSHOT branch (kernel 6.18.x). The
+port is built and tested on commit `3052766a83f1` (2026-08-24, Linux 6.18.44);
+later snapshots already contain some of the patches.
 
 ## Step 2: Install Feeds
 
@@ -55,15 +58,14 @@ root of this repository.
 
 ### 3a. Kernel Patches
 
-Copy all patches to the airoha target's patch directory:
+Copy the kernel patches (not `001` and `002`, see 3b) to the airoha target's patch directory:
 
 ```bash
-cp $REPO/patches/kernel/*.patch target/linux/airoha/patches-6.18/
+cp $REPO/patches/kernel/9*.patch $REPO/patches/kernel/2*.patch \
+   target/linux/airoha/patches-6.18/
 ```
 
 This includes:
-- `001-fix-mt76-led-cflags.patch` — mt76 LED cflags fix (also copy to mt76)
-- `002-fix-led-blink-threshold.patch` — mt76 tpt blink threshold fix (also copy to mt76)
 - `203-*.patch` — pinctrl fixes (GPIO direction, SCU IOMUX reset, pin mux)
 - `900-*.patch`, `901-*.patch` — BMT (bad block management table) support
 - `913-*.patch` — PCIe host bridge reset on init
@@ -71,15 +73,18 @@ This includes:
 - `916-*.patch` — HW GRO TCP support
 - `920-*.patch` — Ethernet driver fixes (GDM, MTU, port config)
 - `924-*.patch` — NPU coherent mailbox DMA
-- `930-*.patch` — EN7523 Ethernet/DSA/PCS patch set (11 patches)
+- `930-*.patch` — EN7523 Ethernet/DSA/PCS patch set (10 patches)
 - `950-*.patch` — Econet NPU driver
 - `960-*.patch` — PCI quirk for root port BAR 0
+- `970-*.patch` — EN7523 resets, `pon` pin group and I2C controller, needed by the GPON drivers
+- `970-*.patch` — clock, pinctrl and I2C changes that GPON will need
 
 ### 3b. mt76 LED Patches
 
 The mt76 patches go in the mt76 package's patch directory:
 
 ```bash
+mkdir -p package/kernel/mt76/patches/
 cp $REPO/patches/kernel/001-fix-mt76-led-cflags.patch \
    $REPO/patches/kernel/002-fix-led-blink-threshold.patch \
    package/kernel/mt76/patches/
@@ -133,6 +138,7 @@ cp mt7916_eeprom.bin \
 Copy the board-specific configuration files:
 
 ```bash
+mkdir -p target/linux/airoha/en7523/base-files/etc/board.d/
 # LED configuration
 cp $REPO/base-files/etc/board.d/01_leds \
    target/linux/airoha/en7523/base-files/etc/board.d/
@@ -195,12 +201,15 @@ for d in $REPO/openwrt-tree/*.diff; do git apply "$d"; done
 ```
 
 - `010` — `en7523.dtsi`: adds the `npu_binary` label used by the board DTS,
-  and makes the SCU a `syscon`/`simple-mfd` with a `pinctrl` child node
+  makes the SCU a `syscon` and adds the `pinctrl` node below the GPIO block
+  (`0x1fbf0200`), as in `an7581.dtsi`
 - `020` — `en7523/config-6.18`: LEDs, GPIO keys, MT7530 DSA, EN7523 PCS,
   thermal, `CONFIG_ECONET_NPU=m`
 - `030` — `generic/config-6.18`: drops the `DEBUG_LL`/`DEBUG_UART` defaults
 - `040` — `button-hotplug`: drops the `kmod-input-core` dependency
   (`CONFIG_INPUT=y` is built in)
+- `050` — `modules.mk`: adds the package `kmod-i2c-mt7621`, so that the I2C driver (patch `970-04`)
+  can be built. It is not in the image unless you select it.
 
 `205-pinctrl-airoha-make-irq-optional.patch` (copied in step 3a) is required by
 the `pinctrl` node from `010`: the EN7523 has no GPIO interrupt line.
@@ -316,8 +325,8 @@ If the router is bricked or has no working OpenWrt:
 3. Load each chunk sequentially (one command at a time):
    ```
    tftpboot 0x8a000000 chunk000
-   tftpboot 0x8a000080 chunk001
-   tftpboot 0x8a000100 chunk002
+   tftpboot 0x8a008000 chunk001
+   tftpboot 0x8a010000 chunk002
    ...
    ```
 4. Verify image integrity:

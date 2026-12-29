@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:05:38 +0700
+Subject: [PATCH] clk: en7523: add the reset pulse operation
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+reset_control_reset() returns -ENOTSUPP on this SoC. The xPON MAC driver needs
+it. Nothing changes for drivers that use assert and deassert.
+
+After 930-117 of https://github.com/Sirherobrine23/airoha_kernel, by way of
+https://github.com/realldz/econet-42x6-openwrt (202-30).
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/clk/clk-en7523.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/drivers/clk/clk-en7523.c b/drivers/clk/clk-en7523.c
+index b224be6..168a626 100644
+--- a/drivers/clk/clk-en7523.c
++++ b/drivers/clk/clk-en7523.c
+@@ -1055,6 +1055,30 @@ static int en7523_reset_deassert(struct reset_controller_dev *rcdev,
+ 	return en7523_reset_update(rcdev, id, false);
+ }
+ 
++static bool en7523_reset_needs_long_pulse(unsigned long id)
++{
++	return id == RST_NR_PER_BANK + 0 ||
++	       id == RST_NR_PER_BANK + 4 ||
++	       id == RST_NR_PER_BANK + 17;
++}
++
++static int en7523_reset_reset(struct reset_controller_dev *rcdev,
++			      unsigned long id)
++{
++	int err;
++
++	err = en7523_reset_assert(rcdev, id);
++	if (err)
++		return err;
++
++	if (en7523_reset_needs_long_pulse(id))
++		usleep_range(5000, 6000);
++	else
++		usleep_range(10, 50);
++
++	return en7523_reset_deassert(rcdev, id);
++}
++
+ static int en7523_reset_status(struct reset_controller_dev *rcdev,
+ 			       unsigned long id)
+ {
+@@ -1086,6 +1110,7 @@ static int en7523_reset_xlate(struct reset_controller_dev *rcdev,
+ static const struct reset_control_ops en7581_reset_ops = {
+ 	.assert = en7523_reset_assert,
+ 	.deassert = en7523_reset_deassert,
++	.reset = en7523_reset_reset,
+ 	.status = en7523_reset_status,
+ };
+ 
