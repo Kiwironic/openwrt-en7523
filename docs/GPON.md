@@ -91,12 +91,24 @@ from RAM, nothing is written to flash. **No fibre for steps 1 and 2.**
 
 1. Before the driver: measure GPIO16 and the supply behind GPIO21, or at least put a power meter on the
    connector, from power-on until a minute after the boot. Expected: no light at any time.
-2. Load the modules by hand, on the serial console: `i2c-mt7621`, `phy-airoha-xpon`, `airoha_lddla`,
-   `airoha-xpon`.
+2. Load the modules by hand, on the serial console. `modprobe` also loads what they need, `insmod` does not:
+
+   ```
+   modprobe i2c-mt7621; modprobe airoha_lddla; modprobe airoha-xpon
+   ```
+
    Without `gpon_listen_only=0` the MAC keeps `TX_DISABLE` high. Keep `dmesg | grep -iE 'xpon|en757|gpon'`.
    Expected without a fibre: `state=0` or `state=2`, `los=1`, a calibration of kind EN7571. Meter: no light.
 3. Only then the fibre: `state=6`, "xPON PHY ready", and `gpon_ploam_rx` of the `xmac` device counts up.
-   If it stays in 0 or 2 with light on the fibre, unload and try `phy-airoha-xpon en7523_pma_ncpo=1`.
+   If it stays in 0 or 2 with light on the fibre, load the PHY again with the oscillator setup:
+
+   ```
+   rmmod airoha-xpon; rmmod phy-airoha-xpon
+   insmod phy-airoha-xpon en7523_pma_ncpo=1; modprobe airoha-xpon
+   ```
+
+If the log says "calibration load failed", the place or the kind of the calibration is wrong. The driver then
+neither sends nor receives.
 
 Stop there. Sending needs the serial number, a confirmed supply polarity and an OLT whose owner agrees.
 The kernel log may contain the serial number: remove it before you publish the log.
