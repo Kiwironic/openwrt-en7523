@@ -195,7 +195,8 @@ for d in $REPO/openwrt-tree/*.diff; do git apply "$d"; done
 ```
 
 - `010` — `en7523.dtsi`: adds the `npu_binary` label used by the board DTS,
-  and makes the SCU a `syscon`/`simple-mfd` with a `pinctrl` child node
+  makes the SCU a `syscon` and adds the `pinctrl` node below the GPIO block
+  (`0x1fbf0200`), as in `an7581.dtsi`
 - `020` — `en7523/config-6.18`: LEDs, GPIO keys, MT7530 DSA, EN7523 PCS,
   thermal, `CONFIG_ECONET_NPU=m`
 - `030` — `generic/config-6.18`: drops the `DEBUG_LL`/`DEBUG_UART` defaults
