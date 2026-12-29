@@ -82,6 +82,7 @@ This includes:
 The mt76 patches go in the mt76 package's patch directory:
 
 ```bash
+mkdir -p package/kernel/mt76/patches/
 cp $REPO/patches/kernel/001-fix-mt76-led-cflags.patch \
    $REPO/patches/kernel/002-fix-led-blink-threshold.patch \
    package/kernel/mt76/patches/
@@ -135,6 +136,7 @@ cp mt7916_eeprom.bin \
 Copy the board-specific configuration files:
 
 ```bash
+mkdir -p target/linux/airoha/en7523/base-files/etc/board.d/
 # LED configuration
 cp $REPO/base-files/etc/board.d/01_leds \
    target/linux/airoha/en7523/base-files/etc/board.d/
