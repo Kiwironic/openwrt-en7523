@@ -22,9 +22,9 @@ Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.
  .../net/ethernet/airoha/airoha_gpon_omci.h    |  13 +
  drivers/net/ethernet/airoha/airoha_ploam.c    | 166 ++-
  drivers/net/ethernet/airoha/airoha_ploam.h    |   8 +
- drivers/net/ethernet/airoha/airoha_xpon.c     | 963 +++++++++++++++---
+ drivers/net/ethernet/airoha/airoha_xpon.c     | 965 +++++++++++++++---
  drivers/net/ethernet/airoha/airoha_xpon.h     |  75 ++
- 8 files changed, 1148 insertions(+), 164 deletions(-)
+ 8 files changed, 1150 insertions(+), 164 deletions(-)
 
 diff --git a/drivers/net/ethernet/airoha/Kconfig b/drivers/net/ethernet/airoha/Kconfig
 index 7899065..d105460 100644
@@ -543,7 +543,7 @@ index 86a6af2..4ed33bf 100644
  /* State queries */
  enum gpon_state ploam_get_state(const struct ploam_priv *pp);
 diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
-index 800bc09..3b218f5 100644
+index 800bc09..a97b5dd 100644
 --- a/drivers/net/ethernet/airoha/airoha_xpon.c
 +++ b/drivers/net/ethernet/airoha/airoha_xpon.c
 @@ -51,6 +51,65 @@
@@ -2032,7 +2032,7 @@ index 800bc09..3b218f5 100644
  };
  
  static const struct airoha_xpon_match_data en751221_xpon_data = {
-@@ -4685,9 +5382,19 @@ static const struct of_device_id airoha_xpon_of_match[] = {
+@@ -4685,9 +5382,21 @@ static const struct of_device_id airoha_xpon_of_match[] = {
  };
  MODULE_DEVICE_TABLE(of, airoha_xpon_of_match);
  
@@ -2042,6 +2042,8 @@ index 800bc09..3b218f5 100644
 +
 +	if (!priv)
 +		return;
++	/* Works and interrupts still run and could switch it on again. */
++	airoha_xpon_phy_shut_tx(priv->phy);
 +	airoha_xpon_tx_enable(priv, false);
 +}
 +

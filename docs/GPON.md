@@ -13,6 +13,8 @@
 | `980-07` | hooks in `airoha_eth` for the MAC |
 | `980-08`, `980-09` | **prototype**: MAC driver with PLOAM, the import and the changes |
 | `dt/en7523-gpon.dtsi` | device tree nodes of the SoC, all disabled; its header names what the board has to add |
+| `dt/en7523-ax3000-gpon-test.dtsi` | listen-only test on this router: GPIO16, GPIO21, EN7571, place of the calibration |
+| `gpon/gpon-serial.sh` | reads `GponSN` from the vendor's `factory_conf`, read-only |
 | `gpon/config` | kernel symbols |
 | `gpon/modules.mk` | kernel module packages |
 
@@ -45,6 +47,20 @@ cat $REPO/gpon/modules.mk >> target/linux/airoha/modules.mk
 
 Then select the packages under *Kernel modules*, *Other modules*.
 
+## This router
+
+| What | Value | From | Confirmed |
+|---|---|---|---|
+| `TX_DISABLE` | GPIO16, high is off | vendor LED configuration; same on two other boards | no |
+| transmitter supply | GPIO21, assumed high is on | vendor LED configuration, the name only | no |
+| optical chip | EN7571, I2C address 0x70 | vendor modules; address from two other boards | no |
+| laser calibration | `reservearea` + 0x140477, 512 bytes | magic word at 0x14050b, that is 0x94 after the start, where the driver looks for it | place yes |
+| GPON serial number | `ptdata`, UBI, `factory_conf`, `GponSN` | found by the owner | yes |
+| PMA oscillators | unknown | | no |
+
+The magic word says which chip the calibration is for: `0x07050701` is GPON and EN7571. The driver compares
+it and keeps the laser off if it does not fit.
+
 ## Before anything runs
 
 A wrong setup can switch the laser on. It can harm eyes, and on a live line it disturbs every other
@@ -59,3 +75,18 @@ one before these are known for the board:
   another one must not have it.
 
 Never publish the calibration, the GPON serial number or a copy of the flash.
+
+## First test on this router
+
+Boot from RAM, nothing is written to flash. **No fibre for steps 1 and 2.**
+
+1. Before the driver: measure GPIO16 and the supply behind GPIO21, or at least put a power meter on the
+   connector, from power-on until a minute after the boot. Expected: no light at any time.
+2. Load the modules by hand, on the serial console: `phy-airoha-xpon`, `airoha_lddla`, `airoha-xpon`.
+   Without `gpon_listen_only=0` the MAC keeps `TX_DISABLE` high. Keep `dmesg | grep -iE 'xpon|en757|gpon'`.
+   Expected without a fibre: `state=0` or `state=2`, `los=1`, a calibration of kind EN7571. Meter: no light.
+3. Only then the fibre: `state=6`, "xPON PHY ready", and `gpon_ploam_rx` of the `xmac` device counts up.
+   If it stays in 0 or 2 with light on the fibre, unload and try `phy-airoha-xpon en7523_pma_ncpo=1`.
+
+Stop there. Sending needs the serial number, a confirmed supply polarity and an OLT whose owner agrees.
+The kernel log may contain the serial number: remove it before you publish the log.

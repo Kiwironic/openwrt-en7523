@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * Listen-only GPON test on the EN7523 AX3000 router. Not used by the normal
+ * build. To try it, add to the end of en7523-ax3000-router.dts:
+ *
+ *	#include "en7523-gpon.dtsi"
+ *	#include "en7523-ax3000-gpon-test.dtsi"
+ *
+ * Read "Before anything runs" in docs/GPON.md first. NOTHING HERE HAS RUN.
+ *
+ * What is known, and from where:
+ *   GPIO16 TX_DISABLE, GPIO21 TX_POWER_ENABLE	vendor LED configuration
+ *   EN7571 at 0x70				vendor modules name the chip; the
+ *						address is the one of two other boards
+ *   calibration at reservearea + 0x140477	magic word at 0x14050b
+ */
+
+&xpon_phy {
+	/* High switches the laser driver off. The driver starts with it high. */
+	tx-disable-gpios = <&gpio0 16 GPIO_ACTIVE_HIGH>;
+
+	/*
+	 * Supply of the transmitter, "asserted" is off. ACTIVE_LOW assumes that
+	 * a high level means on, as the name says. NOT CONFIRMED: check the
+	 * levels in the vendor LED configuration. With the wrong level the
+	 * supply is on when it should be off; TX_DISABLE still holds then.
+	 */
+	vcc-disable-gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
+
+	/*
+	 * airoha,pma-ncpo is left out on purpose: one board needs it, another
+	 * one must not have it. Try both with the module parameter
+	 * en7523_pma_ncpo of phy-airoha-xpon.
+	 */
+	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+
+	en7571: lddla@70 {
+		compatible = "airoha,en7571";
+		reg = <0x70>;
+		#optical-frontend-cells = <0>;
+		nvmem-cells = <&en7571_cal>;
+		nvmem-cell-names = "calibration";
+	};
+};
+
+/* Read-only, like the partition. Its content belongs to this one unit. */
+&reservearea_layout {
+	en7571_cal: calibration@140477 {
+		reg = <0x140477 0x200>;
+	};
+};
+
+&gdm2 {
+	status = "okay";
+};
+
+/* No serial number here: without one the MAC never sends. */
+&xpon {
+	optical-frontends = <&en7571>;
+	optical-frontend-names = "pon";
+	status = "okay";
+};
