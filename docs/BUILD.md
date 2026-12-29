@@ -33,12 +33,12 @@ OpenWrt image for the EN7523 AX3000 router from this repository.
 ```bash
 git clone https://git.openwrt.org/openwrt/openwrt.git
 cd openwrt
-git checkout 28ba2708
+git checkout 3052766a83f1
 ```
 
 This project is built against the OpenWrt SNAPSHOT branch (kernel 6.18.x). The
-patches apply to commit `28ba2708` (2026-09-04, Linux 6.18.44); later snapshots
-already contain some of them.
+port is built and tested on commit `3052766a83f1` (2026-08-24, Linux 6.18.44);
+later snapshots already contain some of the patches.
 
 ## Step 2: Install Feeds
 
@@ -318,8 +318,8 @@ If the router is bricked or has no working OpenWrt:
 3. Load each chunk sequentially (one command at a time):
    ```
    tftpboot 0x8a000000 chunk000
-   tftpboot 0x8a000080 chunk001
-   tftpboot 0x8a000100 chunk002
+   tftpboot 0x8a008000 chunk001
+   tftpboot 0x8a010000 chunk002
    ...
    ```
 4. Verify image integrity:
