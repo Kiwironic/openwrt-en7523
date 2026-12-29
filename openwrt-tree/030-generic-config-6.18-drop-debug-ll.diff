@@ -1,0 +1,24 @@
+diff --git a/target/linux/generic/config-6.18 b/target/linux/generic/config-6.18
+index c6c6cd106..1c7cc1c98 100644
+--- a/target/linux/generic/config-6.18
++++ b/target/linux/generic/config-6.18
+@@ -1401,9 +1401,6 @@ CONFIG_DEBUG_KERNEL=y
+ # CONFIG_DEBUG_KOBJECT is not set
+ # CONFIG_DEBUG_KOBJECT_RELEASE is not set
+ # CONFIG_DEBUG_LIST is not set
+-# CONFIG_DEBUG_LL is not set
+-# CONFIG_DEBUG_LL_UART_8250 is not set
+-# CONFIG_DEBUG_LL_UART_PL01X is not set
+ # CONFIG_DEBUG_LOCKDEP is not set
+ # CONFIG_DEBUG_LOCKING_API_SELFTESTS is not set
+ # CONFIG_DEBUG_LOCK_ALLOC is not set
+@@ -1434,9 +1431,6 @@ CONFIG_DEBUG_KERNEL=y
+ # CONFIG_DEBUG_STACKOVERFLOW is not set
+ # CONFIG_DEBUG_STACK_USAGE is not set
+ # CONFIG_DEBUG_TEST_DRIVER_REMOVE is not set
+-# CONFIG_DEBUG_UART_8250_PALMCHIP is not set
+-# CONFIG_DEBUG_UART_8250_WORD is not set
+-# CONFIG_DEBUG_UART_FLOW_CONTROL is not set
+ # CONFIG_DEBUG_USER is not set
+ # CONFIG_DEBUG_VFS is not set
+ # CONFIG_DEBUG_VIRTUAL is not set
