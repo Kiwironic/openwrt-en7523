@@ -1,0 +1,1520 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:05:38 +0700
+Subject: [PATCH] net: optical: build it, make the EN7571 fail safe
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Hook up Kconfig and Makefile. EN7571: check every I2C transfer, keep the laser
+off on any error, at shutdown and until the calibration is there, report the
+safety latches, refuse impossible temperatures.
+
+Patches 930-53, 930-54, 950-12, 950-15, 950-18, 950-19, 970-16 to 970-18,
+970-29 and 970-32 of https://github.com/gianguyen14/econet-42x6-openwrt,
+branch research/vgp42x6v1-gpon-preview, as far as they concern these files.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/Kconfig                           |   2 +
+ drivers/net/Makefile                          |   1 +
+ drivers/net/optical/airoha/airoha_lddla.h     |  11 +
+ .../net/optical/airoha/airoha_lddla_core.c    | 119 ++++++--
+ drivers/net/optical/airoha/en7571.h           |  27 +-
+ drivers/net/optical/airoha/en7571_adcloop.c   | 221 +++++++++++++-
+ drivers/net/optical/airoha/en7571_ddmi.c      |  20 +-
+ drivers/net/optical/airoha/en7571_main.c      | 280 ++++++++++++++++--
+ drivers/net/optical/airoha/en7571_regs.h      |   8 +-
+ drivers/net/optical/airoha/en7571_txrx.c      | 164 +++++++---
+ drivers/net/optical/core.c                    |  10 +
+ include/linux/optical_frontend.h              |  14 +
+ 12 files changed, 770 insertions(+), 107 deletions(-)
+
+diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
+index ac12eaf..e9e59ab 100644
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -26,6 +26,8 @@ menuconfig NETDEVICES
+ # that for each of the symbols.
+ if NETDEVICES
+ 
++source "drivers/net/optical/Kconfig"
++
+ config MII
+ 	tristate
+ 
+diff --git a/drivers/net/Makefile b/drivers/net/Makefile
+index 73bc63e..0bc9973 100644
+--- a/drivers/net/Makefile
++++ b/drivers/net/Makefile
+@@ -25,6 +25,7 @@ obj-$(CONFIG_NETDEV_LEGACY_INIT) += Space.o
+ obj-$(CONFIG_NETCONSOLE) += netconsole.o
+ obj-$(CONFIG_NETKIT) += netkit.o
+ obj-y += phy/
++obj-y += optical/
+ obj-y += pse-pd/
+ obj-y += mdio/
+ obj-y += pcs/
+diff --git a/drivers/net/optical/airoha/airoha_lddla.h b/drivers/net/optical/airoha/airoha_lddla.h
+index be0bec3..50cf9f3 100644
+--- a/drivers/net/optical/airoha/airoha_lddla.h
++++ b/drivers/net/optical/airoha/airoha_lddla.h
+@@ -156,6 +156,7 @@ airoha_lddla_default_thresholds;
+  * @tx_rearm: rearm the optical transmitter after TX_DISABLE is released.
+  * @tx_timing_calibrate: calibrate chip-local T0/T1 burst timing.
+  * @tx_trace: queue a chip-specific transmitter diagnostic snapshot.
++ * @set_in_service: the link carries traffic or no longer does (must not sleep).
+  *
+  * The refreshers update the matching airoha_lddla.ddmi_* cache and the alarm
+  * bitmap; the shared hwmon and SFP layers only read the cache.
+@@ -180,8 +181,10 @@ struct airoha_lddla_ops {
+ 	u16 (*tx_power_refresh)(struct airoha_lddla *lddla);
+ 	u16 (*rx_power_refresh)(struct airoha_lddla *lddla);
+ 	void (*diag_show)(struct airoha_lddla *lddla, struct seq_file *s);
++	int (*tx_enable)(struct airoha_lddla *lddla, bool enable);
+ 	int (*tx_rearm)(struct airoha_lddla *lddla);
+ 	int (*tx_timing_calibrate)(struct airoha_lddla *lddla);
++	void (*set_in_service)(struct airoha_lddla *lddla, bool on);
+ };
+ 
+ /**
+@@ -226,6 +229,14 @@ struct airoha_lddla {
+ 	u8 bob[AIROHA_LDDLA_BOB_MAX_SIZE];
+ 	size_t bob_len;
+ 	bool bob_valid;
++	bool ready;
++	bool tx_enabled;
++	bool tx_fault_latched;
++	bool i2c_failed;
++	bool temp_bad;	/* the last temperature was impossible */
++	u32 i2c_errors;
++	u8 tx_alarm_streak;
++	u8 rogue_clear_count;
+ 	enum airoha_lddla_bob_source bob_source;
+ 	enum airoha_lddla_bob_endian bob_source_endian;
+ 	u32 bob_magic;
+diff --git a/drivers/net/optical/airoha/airoha_lddla_core.c b/drivers/net/optical/airoha/airoha_lddla_core.c
+index f25ef84..ba4cfe0 100644
+--- a/drivers/net/optical/airoha/airoha_lddla_core.c
++++ b/drivers/net/optical/airoha/airoha_lddla_core.c
+@@ -69,6 +69,29 @@
+  * chip code frequently addresses "reg + 1/2/3" to reach a specific lane.
+  */
+ 
++/*
++ * A failed transfer can lock the transmitter, so give a glitch on the bus a
++ * second and a third chance. Every access may be repeated without harm.
++ */
++#define LDDLA_I2C_TRIES		3
++
++static int lddla_transfer(struct airoha_lddla *lddla, struct i2c_msg *msg,
++			  int num)
++{
++	int ret, i;
++
++	for (i = 0; i < LDDLA_I2C_TRIES; i++) {
++		if (i)
++			usleep_range(200, 400);
++		ret = i2c_transfer(lddla->client->adapter, msg, num);
++		if (ret == num)
++			return 0;
++	}
++
++	lddla->i2c_errors++;
++	return ret < 0 ? ret : -EIO;
++}
++
+ /**
+  * lddla_rd() - read a byte range from the register file.
+  * @lddla: device
+@@ -87,12 +110,8 @@ int lddla_rd(struct airoha_lddla *lddla, u16 addr, u8 *buf, int len)
+ 		{ .addr = lddla->client->addr, .flags = I2C_M_RD, .len = len,
+ 		  .buf = buf },
+ 	};
+-	int ret;
+ 
+-	ret = i2c_transfer(lddla->client->adapter, msg, 2);
+-	if (ret < 0)
+-		return ret;
+-	return ret == 2 ? 0 : -EIO;
++	return lddla_transfer(lddla, msg, 2);
+ }
+ 
+ /**
+@@ -108,7 +127,9 @@ int lddla_rd(struct airoha_lddla *lddla, u16 addr, u8 *buf, int len)
+ int lddla_wr(struct airoha_lddla *lddla, u16 addr, const u8 *buf, int len)
+ {
+ 	u8 tmp[2 + 4];
+-	int ret;
++	struct i2c_msg msg = {
++		.addr = lddla->client->addr, .len = len + 2, .buf = tmp,
++	};
+ 
+ 	if (len > 4)
+ 		return -EINVAL;
+@@ -117,10 +138,7 @@ int lddla_wr(struct airoha_lddla *lddla, u16 addr, const u8 *buf, int len)
+ 	tmp[1] = addr & 0xff;
+ 	memcpy(&tmp[2], buf, len);
+ 
+-	ret = i2c_master_send(lddla->client, tmp, len + 2);
+-	if (ret < 0)
+-		return ret;
+-	return ret == len + 2 ? 0 : -EIO;
++	return lddla_transfer(lddla, &msg, 1);
+ }
+ 
+ /* Read a single byte lane. */
+@@ -551,6 +569,7 @@ airoha_lddla_frontend_get_telemetry(
+ {
+ 	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
+ 	const struct airoha_lddla_ops *ops;
++	u32 errors;
+ 	int ret;
+ 
+ 	if (!lddla || !telemetry)
+@@ -561,29 +580,38 @@ airoha_lddla_frontend_get_telemetry(
+ 	if (ret)
+ 		return ret;
+ 
++	/* A value counts only if every transfer for it went through. */
+ 	memset(telemetry, 0, sizeof(*telemetry));
+-	if (ops->bosa_temp_refresh) {
+-		telemetry->temperature_mc = ops->bosa_temp_refresh(lddla);
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE;
+-	} else if (ops->temp_refresh) {
+-		telemetry->temperature_mc = ops->temp_refresh(lddla);
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE;
++	errors = lddla->i2c_errors;
++	if (ops->bosa_temp_refresh || ops->temp_refresh) {
++		telemetry->temperature_mc = ops->bosa_temp_refresh ?
++			ops->bosa_temp_refresh(lddla) : ops->temp_refresh(lddla);
++		if (lddla->i2c_errors == errors && !lddla->temp_bad)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE;
++		errors = lddla->i2c_errors;
+ 	}
+ 	if (ops->vcc_refresh) {
+ 		telemetry->voltage_uv = ops->vcc_refresh(lddla) * 100U;
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_VOLTAGE;
++		if (lddla->i2c_errors == errors)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_VOLTAGE;
++		errors = lddla->i2c_errors;
+ 	}
+ 	if (ops->bias_refresh) {
+ 		telemetry->bias_ua = ops->bias_refresh(lddla) * 2U;
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_BIAS;
++		if (lddla->i2c_errors == errors)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_BIAS;
++		errors = lddla->i2c_errors;
+ 	}
+ 	if (ops->tx_power_refresh) {
+ 		telemetry->tx_power_nw = ops->tx_power_refresh(lddla) * 100U;
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TX_POWER;
++		if (lddla->i2c_errors == errors)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TX_POWER;
++		errors = lddla->i2c_errors;
+ 	}
+ 	if (ops->rx_power_refresh) {
+ 		telemetry->rx_power_nw = ops->rx_power_refresh(lddla) * 100U;
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_RX_POWER;
++		if (lddla->i2c_errors == errors)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_RX_POWER;
+ 	}
+ 	telemetry->alarms = lddla->alarm;
+ 	telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_ALARMS;
+@@ -603,13 +631,38 @@ airoha_lddla_frontend_get_state(struct optical_frontend *frontend,
+ 
+ 	memset(state, 0, sizeof(*state));
+ 	state->present = true;
+-	state->ready = true;
++	state->ready = lddla->ready && !lddla->i2c_failed && !lddla->tx_fault_latched;
++	state->tx_fault = lddla->tx_fault_latched || lddla->i2c_failed;
++	state->tx_enabled = lddla->tx_enabled;
++	state->calibrated = lddla->bob_valid;
+ 	state->valid = OPTICAL_FRONTEND_STATE_F_PRESENT |
+-		       OPTICAL_FRONTEND_STATE_F_READY;
++		       OPTICAL_FRONTEND_STATE_F_READY |
++		       OPTICAL_FRONTEND_STATE_F_TX_FAULT |
++		       OPTICAL_FRONTEND_STATE_F_TX_ENABLED |
++		       OPTICAL_FRONTEND_STATE_F_CALIBRATED;
+ 
+ 	return 0;
+ }
+ 
++static int airoha_lddla_frontend_tx_enable(struct optical_frontend *frontend,
++					   bool enable)
++{
++	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
++	int ret;
++
++	if (!lddla || !lddla->ops->tx_enable)
++		return -EOPNOTSUPP;
++
++	ret = lddla_lock_ms(lddla, LDDLA_BRINGUP_LOCK_MS);
++	if (ret)
++		return ret;
++
++	ret = lddla->ops->tx_enable(lddla, enable);
++	mutex_unlock(&lddla->lock);
++
++	return ret;
++}
++
+ static int airoha_lddla_frontend_tx_rearm(struct optical_frontend *frontend)
+ {
+ 	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
+@@ -647,12 +700,23 @@ airoha_lddla_frontend_tx_timing_calibrate(struct optical_frontend *frontend)
+ 	return ret;
+ }
+ 
++static void airoha_lddla_frontend_set_in_service(struct optical_frontend *frontend,
++						 bool on)
++{
++	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
++
++	if (lddla && lddla->ops->set_in_service)
++		lddla->ops->set_in_service(lddla, on);
++}
++
+ static const struct optical_frontend_ops airoha_lddla_frontend_ops = {
+ 	.set_mode = airoha_lddla_frontend_set_mode,
+ 	.get_telemetry = airoha_lddla_frontend_get_telemetry,
+ 	.get_state = airoha_lddla_frontend_get_state,
++	.tx_enable = airoha_lddla_frontend_tx_enable,
+ 	.tx_rearm = airoha_lddla_frontend_tx_rearm,
+ 	.tx_timing_calibrate = airoha_lddla_frontend_tx_timing_calibrate,
++	.set_in_service = airoha_lddla_frontend_set_in_service,
+ };
+ 
+ static struct airoha_lddla *airoha_lddla_from_frontend_dev(struct device *dev)
+@@ -834,6 +898,7 @@ int lddla_frontend_register(struct airoha_lddla *lddla)
+ 	if (ops->rx_power_refresh)
+ 		desc->capabilities |= OPTICAL_FRONTEND_CAP_RX_POWER;
+ 	desc->capabilities |= OPTICAL_FRONTEND_CAP_ALARMS |
++			      OPTICAL_FRONTEND_CAP_TX_FAULT |
+ 			      OPTICAL_FRONTEND_CAP_BURST_TX;
+ 	if (ops->tx_rearm)
+ 		desc->capabilities |= OPTICAL_FRONTEND_CAP_TX_REARM;
+@@ -866,6 +931,9 @@ static int airoha_lddla_diag_show(struct seq_file *s, void *unused)
+ 	seq_printf(s, "ddmi bias:   0x%04x\n", lddla->ddmi_current);
+ 	seq_printf(s, "ddmi tx_pwr: 0x%04x\n", lddla->ddmi_tx_power);
+ 	seq_printf(s, "ddmi rx_pwr: 0x%04x\n", lddla->ddmi_rx_power);
++	seq_printf(s, "ready:       %u (tx_enabled=%u tx_fault=%u i2c_failed=%u i2c_errors=%u)\n",
++		   lddla->ready, lddla->tx_enabled, lddla->tx_fault_latched,
++		   lddla->i2c_failed, lddla->i2c_errors);
+ 	seq_printf(s, "alarm:       0x%04x\n", lddla->alarm);
+ 	seq_printf(s, "bob:         %s, %zu bytes, source format %s\n",
+ 		   lddla->bob_valid ? "valid" : "not loaded", lddla->bob_len,
+@@ -910,6 +978,13 @@ static ssize_t airoha_lddla_tx_rearm_write(struct file *file,
+ 	if (!rearm)
+ 		return -EINVAL;
+ 
++	/* Explicit operator write to debugfs tx_rearm clears a latched TX fault. */
++	if (!lddla_lock_ms(lddla, LDDLA_BRINGUP_LOCK_MS)) {
++		lddla->tx_fault_latched = false;
++		lddla->tx_alarm_streak = 0;
++		lddla->rogue_clear_count = 0;
++		mutex_unlock(&lddla->lock);
++	}
+ 	ret = optical_frontend_tx_rearm(lddla->frontend);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/net/optical/airoha/en7571.h b/drivers/net/optical/airoha/en7571.h
+index 4d46c2e..4f128a9 100644
+--- a/drivers/net/optical/airoha/en7571.h
++++ b/drivers/net/optical/airoha/en7571.h
+@@ -29,6 +29,10 @@
+ #define EN7571_VERSION			3
+ #define EN7571_DEFAULT_FW		"airoha/en7571_bob.bin"
+ 
++#define EN7571_ROGUE_STRIKES		3	/* rogue latches before TX is locked */
++#define EN7571_ROGUE_FORGET_SECS	3600	/* without a strike before starting over */
++#define EN7571_RECOVER_SECS		5	/* between attempts after an I2C failure */
++
+ /*
+  * Per-device state for one EN7571 LDDLA controller.  The shared airoha_lddla
+  * object (transport / flash / hwmon / SFP) must be the first member.
+@@ -95,6 +99,15 @@ struct en7571_priv {
+ 
+ 	u32 t_apd;		/* APD update interval (s) */
+ 
++	/* Loop in software while in O5, see en7571_sw_loop() */
++	bool in_service;
++	bool sw_loop;
++	u8 sw_loop_wait;
++
++	unsigned long recover_at;	/* next attempt after an I2C failure */
++	unsigned long rogue_last;	/* last rogue strike */
++	u32 tx_faults, rogues;		/* times the chip set these latches */
++
+ 	/* Free-running 1 Hz tick counter. */
+ 	u32 cnt;
+ };
+@@ -121,10 +134,10 @@ u32 en7571_pwradc_get(struct en7571_priv *priv);
+ 
+ /* --- Tx path / power-control loop (en7571_txrx.c) --- */
+ void en7571_7571_enable(struct en7571_priv *priv);
+-void en7571_safe_reset(struct en7571_priv *priv);
+-void en7571_dcl_start(struct en7571_priv *priv);
+-void en7571_dcl_stop(struct en7571_priv *priv);
+-void en7571_reg_init(struct en7571_priv *priv);
++int en7571_safe_reset(struct en7571_priv *priv);
++int en7571_dcl_start(struct en7571_priv *priv);
++int en7571_dcl_stop(struct en7571_priv *priv);
++int en7571_reg_init(struct en7571_priv *priv);
+ void en7571_force_mode(struct en7571_priv *priv);
+ void en7571_auto_lock_mode(struct en7571_priv *priv);
+ void en7571_mpdh_stepsize(struct en7571_priv *priv, bool enable);
+@@ -132,7 +145,7 @@ void en7571_burst_ctrl(struct en7571_priv *priv);
+ void en7571_t1delay_setting(struct en7571_priv *priv, bool enable);
+ void en7571_link_reg(struct en7571_priv *priv, bool enable);
+ void en7571_single_cl_mode(struct en7571_priv *priv);
+-void en7571_open_loop_mode(struct en7571_priv *priv, bool enable);
++int en7571_open_loop_mode(struct en7571_priv *priv, bool enable);
+ void en7571_lut_recover(struct en7571_priv *priv);
+ void en7571_lut_tracking(struct en7571_priv *priv);
+ void en7571_cdr(struct en7571_priv *priv, bool enable);
+@@ -143,7 +156,7 @@ void en7571_set_t0t1_delay(struct en7571_priv *priv, u8 delay);
+ void en7571_apd_init(struct en7571_priv *priv);
+ void en7571_apd_control(struct en7571_priv *priv);
+ void en7571_apd_write(struct en7571_priv *priv, u8 code);
+-void en7571_rogue_clear(struct en7571_priv *priv);
++int en7571_rogue_clear(struct en7571_priv *priv);
+ void en7571_tx_alarms(struct en7571_priv *priv);
+ u32 en7571_info(struct en7571_priv *priv, u8 select);
+ 
+@@ -174,5 +187,7 @@ void en7571_change_imod(struct en7571_priv *priv, u32 v);
+ void en7571_change_ibias(struct en7571_priv *priv, u32 v);
+ void en7571_cross_imod(struct en7571_priv *priv, u32 v);
+ void en7571_change_mpdh(struct en7571_priv *priv, u32 v);
++bool en7571_sw_loop(struct en7571_priv *priv, u32 c);
++int en7571_sw_loop_stop(struct en7571_priv *priv);
+ 
+ #endif /* _EN7571_H */
+diff --git a/drivers/net/optical/airoha/en7571_adcloop.c b/drivers/net/optical/airoha/en7571_adcloop.c
+index 3183f58..021a0f6 100644
+--- a/drivers/net/optical/airoha/en7571_adcloop.c
++++ b/drivers/net/optical/airoha/en7571_adcloop.c
+@@ -28,9 +28,15 @@
+ #include <linux/delay.h>
+ #include <linux/kernel.h>
+ #include <linux/math64.h>
++#include <linux/moduleparam.h>
+ 
+ #include "en7571.h"
+ 
++static bool en7571_sw_loop_enable;
++module_param_named(en7571_sw_loop, en7571_sw_loop_enable, bool, 0644);
++MODULE_PARM_DESC(en7571_sw_loop,
++		 "correct the laser currents by software in O5 like the vendor firmware (default 0: loops of the chip)");
++
+ /* ------------------------------------------------------------------ */
+ /* ADC / temperature sensor / PWRADC				      */
+ /* ------------------------------------------------------------------ */
+@@ -180,15 +186,32 @@ void en7571_efuse_temp(struct en7571_priv *priv)
+  *   IC_temp        = 495.8 - 327.5 * sensor_voltage - eFuse_offset - 3.44
+  *   BOSA_temp      = IC_temp - BOSA_offset
+  * with T_V_offset / T_V_slope held x10 (default 4958 / 3275 = 495.8 / 327.5).
++ *
++ * The voltage of the APD follows from the result, so keep the last one when a
++ * transfer failed or the ADC returns nonsense; a dead ADC reads 492 degC.
+  */
+ void en7571_temp_update(struct en7571_priv *priv)
+ {
++	u32 errors = priv->lddla.i2c_errors;
+ 	u32 raw = en7571_adc_temp(priv);
+ 	s64 sensor_uv = en7571_adc_code_to_uv(priv, raw);
++	s32 temp;
++
++	if (priv->lddla.i2c_errors != errors)
++		return;
+ 
+-	priv->ic_temp_mc = 100 * priv->temp_offset_x10 -
++	temp = 100 * priv->temp_offset_x10 -
+ 		div_s64((s64)priv->temp_slope_x10 * sensor_uv, 10000) -
+ 		priv->efuse_offset_mc - EN7571_EFUSE_FIXED_OFFSET_MC;
++	priv->lddla.temp_bad = temp < EN7571_TEMP_MIN_MC ||
++			       temp > EN7571_TEMP_MAX_MC;
++	if (priv->lddla.temp_bad) {
++		dev_warn_once(priv->lddla.dev,
++			      "%d degC cannot be true, staying with %d\n",
++			      temp / 1000, priv->ic_temp_mc / 1000);
++		return;
++	}
++	priv->ic_temp_mc = temp;
+ 	priv->bosa_temp_mc = priv->ic_temp_mc - priv->bosa_temp_offset_mc;
+ 	priv->env_temp_mc = priv->ic_temp_mc - priv->env_temp_offset_mc;
+ }
+@@ -428,24 +451,210 @@ void en7571_swkt(struct en7571_priv *priv)
+ 	en7571_tune_kt(priv, ratio_now >= 0 ? factor_ht : factor_lt);
+ }
+ 
++/* --- Software loop in O5 (optional) --- */
++
++/* Limits of a DAC value from flash, or the defaults without them. */
++static void en7571_dac_limits(struct en7571_priv *priv, u32 off, s32 *min,
++			      s32 *max)
++{
++	u32 w = lddla_flash_read(&priv->lddla, off);
++	s32 lo = (w >> 16) & 0xfff, hi = w & 0xfff;
++
++	if (w == EN7571_FLASH_ERASED || lo < *min || hi > *max || lo >= hi)
++		return;
++	*min = lo;
++	*max = hi;
++}
++
++/*
++ * The chip takes the two bytes of a DAC value one after the other. Send them
++ * in the order that never puts a value above both the old and the new one on
++ * the laser in between.
++ */
++static int en7571_dac_write(struct en7571_priv *priv, u16 reg, s32 old, s32 v)
++{
++	u8 b[2] = { v & 0xff, (v >> 8) & 0x0f };
++	int ret;
++
++	if ((v >> 8) >= (old >> 8))
++		return lddla_wr(&priv->lddla, reg, b, 2);
++
++	ret = lddla_wr8(&priv->lddla, reg + 1, b[1]);
++	return ret ?: lddla_wr8(&priv->lddla, reg, b[0]);
++}
++
++/* Follow the measured average power by at most four steps of Ibias a second. */
++static void en7571_sw_ibias(struct en7571_priv *priv)
++{
++	s32 err = (s32)en7571_info(priv, EN7571_SELECT_PAV_CAL) -
++		  (s32)en7571_info(priv, EN7571_SELECT_PAV_NOW);
++	s32 now = en7571_info(priv, EN7571_SELECT_IBIAS_NOW);
++	s32 lo = EN7571_SW_IBIAS_MIN, hi = EN7571_DAC_MAX_DEF, v;
++
++	if (!now || !err)		/* unreadable, or nothing to do */
++		return;
++
++	en7571_dac_limits(priv, EN7571_FL_IBIAS_LIMITER, &lo, &hi);
++	v = err > 0 ? min(now + 4, hi) : max(now - 4, min(now, lo));
++	/* A small error is no reason to go back and forth over a byte limit. */
++	if (v == now || ((v ^ now) >> 8 && abs(err) < 16))
++		return;
++	en7571_dac_write(priv, EN7571_P0_PWR_CTRL_CS2, now, v);
++}
++
++/* Modulation current for the present average current, from the KT factors. */
++static void en7571_sw_imod(struct en7571_priv *priv)
++{
++	u32 cal = lddla_flash_read(&priv->lddla, EN7571_FL_IAV_IMOD);
++	u32 kt = lddla_flash_read(&priv->lddla, EN7571_FL_KT);
++	s32 ibias = en7571_info(priv, EN7571_SELECT_IBIAS_NOW);
++	s32 now = en7571_info(priv, EN7571_SELECT_IMOD_NOW);
++	s32 lo = EN7571_DA_IMOD_MIN, hi = EN7571_DAC_MAX_DEF;
++	s32 diff, factor, v;
++
++	if (cal == EN7571_FLASH_ERASED || !ibias || !now ||
++	    (priv->kt != EN7571_KT_NORMAL && priv->kt != EN7571_KT_INVERSE))
++		return;
++	if (kt == EN7571_FLASH_ERASED)
++		kt = EN7571_FL_KT_DEFAULT;
++
++	diff = ((ibias * 0x472 + now * 0x200) >> 10) -
++	       (s32)((cal & EN7571_FL_IAV_MASK) >> 16);
++	factor = diff >= 0 ? kt & 0xffff : kt >> 16;
++	if (diff < 0 && priv->kt == EN7571_KT_INVERSE)
++		factor = -factor;
++
++	v = div_s64((s64)(cal & EN7571_FL_IMOD_MASK) *
++		    max((s64)factor * diff + 0x20000, 0LL), 0x20000);
++	en7571_dac_limits(priv, EN7571_FL_IMOD_LIMITER, &lo, &hi);
++	v = clamp(v, lo, hi);
++	/* Near a multiple of 256 stay on the side where the value is now. */
++	if (((v >> 8) > (now >> 8) && (v & 0xff) <= 0x10) ||
++	    ((v >> 8) < (now >> 8) && (v & 0xff) >= 0xf0))
++		return;
++	v = clamp(v, now - 32, now + 32);
++	if (v != now)
++		en7571_dac_write(priv, EN7571_P1_PWR_CTRL_CS2, now, v);
++}
++
++/* Give the currents back to the loops of the chip. */
++int en7571_sw_loop_stop(struct en7571_priv *priv)
++{
++	int ret;
++
++	if (!priv->sw_loop)
++		return 0;
++
++	ret = en7571_dcl_stop(priv) ?: en7571_open_loop_mode(priv, false);
++	if (ret)
++		return ret;
++	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0, EN7571_PWR_CTRL_EN_MASK, 0);
++	en7571_hw_reset(priv);
++	en7571_7571_enable(priv);
++	if (priv->lddla.tx_enabled && !priv->lddla.tx_fault_latched)
++		ret = en7571_dcl_start(priv);
++	priv->sw_loop = false;
++	dev_info(priv->lddla.dev, "EN7571 laser currents back in the loops of the chip\n");
++	return ret;
++}
++
++/**
++ * en7571_sw_loop() - hold the laser currents by software while in O5
++ * @priv: device
++ * @c: tick counter
++ *
++ * The loops of the chip measure the light of every burst. The vendor firmware
++ * does not leave them running on user traffic: in O5 it freezes the currents
++ * and corrects them slowly, Ibias by the average power every second and Imod
++ * by the temperature factors every ten seconds. The loops of the chip have
++ * proved good on hardware, so this is only here to compare the two.
++ *
++ * Return: true while the software holds the currents.
++ */
++bool en7571_sw_loop(struct en7571_priv *priv, u32 c)
++{
++	s32 err;
++
++	if (!READ_ONCE(en7571_sw_loop_enable) || !READ_ONCE(priv->in_service) ||
++	    !priv->lddla.tx_enabled || priv->lddla.tx_fault_latched) {
++		priv->sw_loop_wait = 0;
++		en7571_sw_loop_stop(priv);
++		return false;
++	}
++
++	if (!priv->sw_loop) {
++		s32 ibias, imod;
++
++		/* Take over once the power is right, or after five seconds. */
++		err = (s32)en7571_info(priv, EN7571_SELECT_PAV_CAL) -
++		      (s32)en7571_info(priv, EN7571_SELECT_PAV_NOW);
++		if (abs(err) >= 3 && ++priv->sw_loop_wait < 5)
++			return false;
++		imod = en7571_info(priv, EN7571_SELECT_IMOD_NOW);
++		ibias = en7571_info(priv, EN7571_SELECT_IBIAS_NOW);
++		if (!imod || !ibias ||
++		    en7571_dac_write(priv, EN7571_P1_PWR_CTRL_CS2, imod, imod) ||
++		    en7571_dac_write(priv, EN7571_P0_PWR_CTRL_CS2, ibias, ibias))
++			return false;
++		priv->sw_loop = true;
++		if (en7571_open_loop_mode(priv, true)) {
++			en7571_sw_loop_stop(priv);
++			return false;
++		}
++		dev_info(priv->lddla.dev,
++			 "EN7571 laser currents held by software: ibias=0x%03x imod=0x%03x\n",
++			 ibias, imod);
++		return true;
++	}
++
++	if (c % 10 == 7)
++		en7571_sw_imod(priv);
++	else
++		en7571_sw_ibias(priv);
++	return true;
++}
++
+ /* --- Single-closed / open-loop (LUT) modes --- */
+ 
+ /* Switch to single-closed-loop mode (freeze MPDH, reset the loop). */
+ void en7571_single_cl_mode(struct en7571_priv *priv)
+ {
+-	en7571_dcl_stop(priv);
++	int ret;
++
++	/*
++	 * GPON-06 (R10): DCL stop/start drive the laser control loop over I2C;
++	 * a silent failure here leaves the loop in an inconsistent state. Check
++	 * the return codes and record an I2C failure so the frontend reports
++	 * not-ready instead of continuing with an unknown laser-loop state.
++	 */
++	ret = en7571_dcl_stop(priv);
++	if (ret) {
++		priv->lddla.i2c_failed = true;
++		dev_warn(priv->lddla.dev,
++			 "EN7571 single-CL: DCL stop failed (%d)\n", ret);
++		return;
++	}
+ 	en7571_mpdh_stepsize(priv, false);
+ 	en7571_hw_reset(priv);
+-	en7571_dcl_start(priv);
++	if (priv->lddla.tx_enabled && !priv->lddla.tx_fault_latched) {
++		ret = en7571_dcl_start(priv);
++		if (ret) {
++			priv->lddla.i2c_failed = true;
++			dev_warn(priv->lddla.dev,
++				 "EN7571 single-CL: DCL restart failed (%d)\n", ret);
++		}
++	}
+ }
+ 
+ /* Force both phases open-loop (or release them) via P0/P1_PWR_CTRL_CS3. */
+-void en7571_open_loop_mode(struct en7571_priv *priv, bool enable)
++int en7571_open_loop_mode(struct en7571_priv *priv, bool enable)
+ {
+ 	u8 v = enable ? EN7571_ERC_OPEN_LOOP : 0;
+ 
+-	lddla_update8(&priv->lddla, EN7571_P0_PWR_CTRL_CS3, EN7571_ERC_OPEN_LOOP_MASK, v);
+-	lddla_update8(&priv->lddla, EN7571_P1_PWR_CTRL_CS3, EN7571_ERC_OPEN_LOOP_MASK, v);
++	return lddla_update8(&priv->lddla, EN7571_P0_PWR_CTRL_CS3,
++			     EN7571_ERC_OPEN_LOOP_MASK, v) ?:
++	       lddla_update8(&priv->lddla, EN7571_P1_PWR_CTRL_CS3,
++			     EN7571_ERC_OPEN_LOOP_MASK, v);
+ }
+ 
+ /* Read one flash LUT anchor (12-bit Ibias in [27:16], Imod in [11:0]). */
+diff --git a/drivers/net/optical/airoha/en7571_ddmi.c b/drivers/net/optical/airoha/en7571_ddmi.c
+index 5688f8b..c102437 100644
+--- a/drivers/net/optical/airoha/en7571_ddmi.c
++++ b/drivers/net/optical/airoha/en7571_ddmi.c
+@@ -88,13 +88,21 @@ u16 en7571_tx_power_ddmi(struct en7571_priv *priv)
+ 	}
+ 
+ 	div = pwradc_up - (s32)dn;
+-	if (div)
+-		tx_now = (s32)div_s64((s64)((s32)now - (s32)dn) * tx_up, div);
+-	else
+-		dev_dbg(priv->lddla.dev, "invalid Tx power point\n");
++	if (k1 == EN7571_FLASH_ERASED || div <= 0 || tx_up <= 0) {
++		dev_dbg(priv->lddla.dev, "invalid Tx power calibration (k1=%#x div=%d)\n",
++			k1, div);
++		priv->lddla.ddmi_tx_power = 0;
++		return 0;
++	}
+ 
+-	/* mW x100 -> SFF-8472 0.1 uW; the word never reports zero. */
+-	priv->lddla.ddmi_tx_power = (tx_now == 0) ? 1 : (u16)(100 * tx_now);
++	{
++		s64 scaled;
++
++		tx_now = (s32)div_s64((s64)((s32)now - (s32)dn) * tx_up, div);
++		scaled = (s64)tx_now * 100;
++		/* Clamp in 64-bit so high power never wraps u16 (e.g. 80000 -> 14464). */
++		priv->lddla.ddmi_tx_power = (u16)clamp_t(s64, scaled, 1, 65535);
++	}
+ 	return priv->lddla.ddmi_tx_power;
+ }
+ 
+diff --git a/drivers/net/optical/airoha/en7571_main.c b/drivers/net/optical/airoha/en7571_main.c
+index 032ca3f..79e28d2 100644
+--- a/drivers/net/optical/airoha/en7571_main.c
++++ b/drivers/net/optical/airoha/en7571_main.c
+@@ -131,7 +131,9 @@ static void en7571_load_config(struct en7571_priv *priv)
+ int en7571_init(struct en7571_priv *priv)
+ {
+ 	static const u8 zero[4] = { 0, 0, 0, 0 };
++	u32 errors = priv->lddla.i2c_errors;
+ 	u32 magic;
++	int ret;
+ 
+ 	en7571_load_config(priv);
+ 
+@@ -187,31 +189,53 @@ int en7571_init(struct en7571_priv *priv)
+ 		goto invalid_bob;
+ 	}
+ 
+-	en7571_reg_init(priv);
++	ret = en7571_reg_init(priv);
++	if (ret) {
++		priv->lddla.i2c_failed = true;
++		priv->lddla.ready = false;
++		priv->lddla.tx_enabled = false;
++		en7571_dcl_stop(priv);
++		dev_err(priv->lddla.dev,
++			"EN7571 reg_init I2C failed (%d); keeping TX dark\n", ret);
++		return ret;
++	}
+ 	en7571_load_tx_cal_data(priv);
+ 	en7571_txsd_level(priv);
+ 	en7571_rssi_gain_init(priv);
+ 	en7571_los_level(priv);
+-	en7571_rogue_clear(priv);
+-	en7571_safe_reset(priv);
+-	en7571_link_reg(priv, true);
+-	en7571_dcl_start(priv);
++	/* Keep DCL halted and TX quiesced until xPON explicitly calls tx_enable(true). */
++	en7571_dcl_stop(priv);
++	en7571_link_reg(priv, false);
++	priv->lddla.tx_enabled = false;
+ 	en7571_config(priv);
++	priv->lddla.ready = priv->lddla.bob_valid;
++
++	/* Not every step reports errors. en7571_recover() starts over. */
++	if (priv->lddla.i2c_errors != errors) {
++		priv->lddla.i2c_failed = true;
++		dev_err(priv->lddla.dev,
++			"EN7571 not programmed completely, TX stays dark until it is\n");
++		return 0;
++	}
+ 
+ 	dev_info(priv->lddla.dev,
+-		 "EN7571 initialised: %s, rev %d, KT%d, DDMI%d\n",
++		 "EN7571 initialised (TX dark until enabled): %s, rev %d, KT%d, DDMI%d\n",
+ 		 priv->lddla.pon_mode == EN7571_PON_GPON ? "GPON" : "EPON",
+ 		 priv->ver, priv->kt, priv->internal_ddmi);
+ 	return 0;
+ 
+ invalid_bob:
+ 	dev_warn(priv->lddla.dev,
+-		 "invalid or unsupported EN7571 BOB magic 0x%08x; DDMI disabled\n",
++		 "invalid or unsupported EN7571 BOB magic 0x%08x; TX locked, DDMI disabled\n",
+ 		 magic);
+-	/* Quiesce the loop set-points, then minimal LOS-only mode. */
++	/* Quiesce the loop set-points, halt DCL, then minimal LOS-only mode. */
++	en7571_dcl_stop(priv);
++	en7571_link_reg(priv, false);
+ 	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_9, zero, 4);
+ 	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_D, zero, 4);
+ 	en7571_los_init(priv);
++	priv->lddla.ready = false;
++	priv->lddla.tx_enabled = false;
+ 	priv->internal_ddmi = EN7571_DDMI_OFF;
+ 	return 0;
+ }
+@@ -220,6 +244,46 @@ invalid_bob:
+ /* 1 Hz periodic state machine					      */
+ /* ------------------------------------------------------------------ */
+ 
++/*
++ * The safe circuit of the chip switches the laser off by itself and keeps a
++ * latch until the next rearm. Report the latches while the laser should be on;
++ * the OLT notices the silence and starts a new activation, which rearms.
++ */
++static void en7571_check_latches(struct en7571_priv *priv)
++{
++	struct airoha_lddla *lddla = &priv->lddla;
++	u32 safe, rogue, now = 0, new;
++
++	if (lddla->rogue_clear_count && !lddla->tx_fault_latched &&
++	    time_after(jiffies, priv->rogue_last + EN7571_ROGUE_FORGET_SECS * HZ))
++		lddla->rogue_clear_count = 0;
++
++	if (lddla->tx_enabled) {
++		if (lddla_rd32(lddla, EN7571_SAFE_PROTECT, &safe) ||
++		    lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue))
++			return;
++		if (safe & EN7571_TX_FAULT_STATUS_MASK)
++			now |= OPTICAL_FRONTEND_ALARM_TX_FAULT;
++		if (rogue & EN7571_ROGUE_ONU_STATUS_MASK)
++			now |= OPTICAL_FRONTEND_ALARM_TX_ROGUE;
++	}
++
++	new = now & ~lddla->alarm;
++	lddla->alarm &= ~(OPTICAL_FRONTEND_ALARM_TX_FAULT |
++			  OPTICAL_FRONTEND_ALARM_TX_ROGUE);
++	lddla->alarm |= now;
++	if (!new)
++		return;
++
++	priv->tx_faults += !!(new & OPTICAL_FRONTEND_ALARM_TX_FAULT);
++	priv->rogues += !!(new & OPTICAL_FRONTEND_ALARM_TX_ROGUE);
++	dev_warn_ratelimited(lddla->dev,
++			     "EN7571 safety latch set:%s%s (0x100=%08x 0x168=%08x)\n",
++			     new & OPTICAL_FRONTEND_ALARM_TX_FAULT ? " TxFault" : "",
++			     new & OPTICAL_FRONTEND_ALARM_TX_ROGUE ? " rogue" : "",
++			     safe, rogue);
++}
++
+ /**
+  * en7571_tick() - 1 Hz control and DDMI-refresh state machine.
+  * @priv: device
+@@ -233,6 +297,8 @@ void en7571_tick(struct en7571_priv *priv)
+ 	u32 c = priv->cnt;
+ 	bool fast = priv->fast_ddmi;
+ 
++	en7571_check_latches(priv);
++
+ 	if (priv->internal_ddmi == EN7571_DDMI_ON) {
+ 		/*
+ 		 * APD voltage tracking (GPON only) every T_APD seconds.  The
+@@ -268,7 +334,7 @@ void en7571_tick(struct en7571_priv *priv)
+ 		/* Open-loop / single-closed-loop: track the bias/mod LUT. */
+ 		if (c % EN7571_SWKT_PERIOD == EN7571_SWKT_PERIOD - 3)
+ 			en7571_lut_tracking(priv);
+-	} else if (priv->kt != EN7571_KT_OFF) {
++	} else if (!en7571_sw_loop(priv, c) && priv->kt != EN7571_KT_OFF) {
+ 		/* Temperature-compensation (KT) runs every tick while up. */
+ 		en7571_swkt(priv);
+ 	}
+@@ -276,6 +342,55 @@ void en7571_tick(struct en7571_priv *priv)
+ 	priv->cnt++;
+ }
+ 
++/* The chip saw light outside a burst. The third time locks the transmitter. */
++static bool en7571_rogue_strike(struct en7571_priv *priv)
++{
++	struct airoha_lddla *lddla = &priv->lddla;
++
++	priv->rogue_last = jiffies;
++	if (++lddla->rogue_clear_count < EN7571_ROGUE_STRIKES)
++		return false;
++
++	dev_crit(lddla->dev, "EN7571 rogue-ONU latched %u times; locking TX off\n",
++		 lddla->rogue_clear_count);
++	lddla->tx_fault_latched = true;
++	return true;
++}
++
++static void en7571_set_defaults(struct en7571_priv *priv);
++
++/*
++ * The state of the chip is unknown after a failed transfer. Once it answers
++ * again, program it from the start, which leaves the laser off. TX_DISABLE is
++ * asserted meanwhile: every caller does that when an operation fails. A fault
++ * of the transmitter itself stays latched.
++ */
++static void en7571_recover(struct en7571_priv *priv)
++{
++	struct airoha_lddla *lddla = &priv->lddla;
++	u32 errors, rogue;
++
++	if (time_before(jiffies, priv->recover_at))
++		return;
++	priv->recover_at = jiffies + EN7571_RECOVER_SECS * HZ;
++
++	/* A reset clears the rogue latch, so look at it first. */
++	if (lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue))
++		return;
++	if (rogue & EN7571_ROGUE_ONU_STATUS_MASK)
++		en7571_rogue_strike(priv);
++
++	errors = lddla->i2c_errors;
++	en7571_sw_loop_stop(priv);
++	en7571_set_defaults(priv);
++	if (en7571_detect(priv) != 1 || en7571_init(priv) ||
++	    lddla->i2c_errors != errors)
++		return;
++
++	lddla->i2c_failed = false;
++	dev_info(lddla->dev, "EN7571 answers again and is reprogrammed\n");
++}
++
+ static void en7571_tick_work(struct work_struct *work)
+ {
+ 	struct en7571_priv *priv = container_of(to_delayed_work(work),
+@@ -283,7 +398,10 @@ static void en7571_tick_work(struct work_struct *work)
+ 
+ 	/* If a diagnostic path is holding the lock, skip this tick. */
+ 	if (!lddla_lock(&priv->lddla)) {
+-		en7571_tick(priv);
++		if (priv->lddla.i2c_failed)
++			en7571_recover(priv);
++		else
++			en7571_tick(priv);
+ 		mutex_unlock(&priv->lddla.lock);
+ 	}
+ 
+@@ -357,30 +475,122 @@ static int en7571_op_tx_timing_calibrate(struct airoha_lddla *lddla)
+ 	return en7571_tgen_calibrate(priv);
+ }
+ 
++static int en7571_quiesce(struct en7571_priv *priv)
++{
++	int ret;
++
++	priv->lddla.tx_enabled = false;
++	ret = en7571_sw_loop_stop(priv) ?: en7571_dcl_stop(priv);
++	if (ret) {
++		/*
++		 * The real state of the transmitter is unknown now. Nothing
++		 * enables it again until en7571_recover() has programmed the
++		 * chip anew. The TX_DISABLE signal of the board is gated on
++		 * its own by airoha_xpon_tx_enable(false).
++		 */
++		priv->lddla.i2c_failed = true;
++		dev_crit(priv->lddla.dev,
++			 "EN7571 DCL stop failed (%d), transmitter state unknown\n",
++			 ret);
++	}
++	en7571_link_reg(priv, false);
++	return ret;
++}
++
++static int en7571_op_tx_enable(struct airoha_lddla *lddla, bool enable)
++{
++	struct en7571_priv *priv = container_of(lddla, struct en7571_priv, lddla);
++	int ret;
++
++	if (!enable)
++		return en7571_quiesce(priv);
++
++	if (!lddla->bob_valid || !lddla->ready || lddla->i2c_failed ||
++	    lddla->tx_fault_latched || lddla->pon_mode == EN7571_PON_UNKNOWN) {
++		dev_warn(lddla->dev,
++			 "EN7571 refusing TX enable (cal=%u ready=%u i2c_err=%u fault=%u mode=%d)\n",
++			 lddla->bob_valid, lddla->ready, lddla->i2c_failed,
++			 lddla->tx_fault_latched, lddla->pon_mode);
++		return -EACCES;
++	}
++
++	en7571_link_reg(priv, true);
++	ret = en7571_dcl_start(priv);
++	if (ret) {
++		lddla->i2c_failed = true;
++		en7571_quiesce(priv);
++		return ret;
++	}
++
++	priv->lddla.tx_enabled = true;
++	return 0;
++}
++
+ static int en7571_op_tx_rearm(struct airoha_lddla *lddla)
+ {
+ 	struct en7571_priv *priv = container_of(lddla, struct en7571_priv, lddla);
+ 	int ret;
+ 
+-	ret = lddla_update8(lddla, EN7571_PWR_CTRL_0 + 1,
+-			    EN7571_DCL_RST_B_MASK, EN7571_DCL_RST_B);
++	if (!lddla->bob_valid || !lddla->ready || lddla->i2c_failed ||
++	    lddla->tx_fault_latched)
++		return -EPERM;
++
++	if (lddla->rogue_clear_count >= EN7571_ROGUE_STRIKES) {
++		dev_crit(lddla->dev,
++			 "EN7571 rogue clear limit reached (%u); refusing auto-rearm\n",
++			 lddla->rogue_clear_count);
++		lddla->tx_fault_latched = true;
++		en7571_quiesce(priv);
++		return -EPERM;
++	}
++
++	ret = en7571_dcl_start(priv);
+ 	if (ret) {
++		lddla->i2c_failed = true;
+ 		dev_warn(lddla->dev, "EN7571 TX rearm DCL failed: %d\n", ret);
+ 		return ret;
+ 	}
+ 
+ 	/*
+-	 * Match the vendor EN7571 re-arm ordering: clear a stale rogue-ONU
+-	 * latch before resetting the transmitter safe circuit.
++	 * GPON-02 (R10): only a rearm that follows an ACTUAL hardware
++	 * rogue-ONU latch counts toward the auto-rearm lockout, so benign
++	 * bring-up / LOS-recovery / watchdog rearms never accumulate.
+ 	 */
+-	en7571_rogue_clear(priv);
++	{
++		u32 rogue_sts = 0;
++
++		ret = lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue_sts);
++		if (ret) {
++			/* Do not rearm without knowing the rogue latch. */
++			lddla->i2c_failed = true;
++			dev_crit(lddla->dev,
++				 "EN7571 rogue-status read failed (%d), keeping TX off\n",
++				 ret);
++			en7571_quiesce(priv);
++			return ret;
++		}
++		if (rogue_sts & EN7571_ROGUE_ONU_STATUS_MASK) {
++			if (en7571_rogue_strike(priv)) {
++				en7571_quiesce(priv);
++				return -EPERM;
++			}
++		}
++	}
++	ret = en7571_rogue_clear(priv);
++	if (ret) {
++		lddla->i2c_failed = true;
++		dev_warn(lddla->dev, "EN7571 rogue clear failed: %d\n", ret);
++		en7571_quiesce(priv);
++		return ret;
++	}
+ 
+-	ret = lddla_update8(lddla, EN7571_SAFE_PROTECT + 1,
+-			    EN7571_SAFE_CIRCUIT_MASK,
+-			    EN7571_SAFE_CIRCUIT_RESET);
+-	if (ret)
++	ret = en7571_safe_reset(priv);
++	if (ret) {
++		lddla->i2c_failed = true;
+ 		dev_warn(lddla->dev, "EN7571 TX rearm safe reset failed: %d\n",
+ 			 ret);
++		en7571_quiesce(priv);
++	}
+ 
+ 	return ret;
+ }
+@@ -410,11 +620,13 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
+ 	seq_printf(s, "version:     %d\n", EN7571_VERSION);
+ 	seq_printf(s, "silicon rev: %d\n", priv->ver);
+ 	seq_printf(s, "loop:        %s\n",
+-		   priv->scl ? "single-closed" : priv->dol ? "open" : "dual-closed");
++		   priv->scl ? "single-closed" : priv->dol ? "open" :
++		   priv->sw_loop ? "software" : "dual-closed");
+ 	seq_printf(s, "kt:          %d\n", priv->kt);
+ 	seq_printf(s, "ddmi mod:    0x%04x\n", en7571_mod_ddmi(priv));
+-	seq_printf(s, "ic_temp:     %d.%03d degC\n",
+-		   priv->ic_temp_mc / 1000, abs(priv->ic_temp_mc % 1000));
++	seq_printf(s, "ic_temp:     %d.%03d degC%s\n",
++		   priv->ic_temp_mc / 1000, abs(priv->ic_temp_mc % 1000),
++		   priv->lddla.temp_bad ? " (not measured)" : "");
+ 	seq_printf(s, "bosa_temp:   %d.%03d degC\n",
+ 		   priv->bosa_temp_mc / 1000, abs(priv->bosa_temp_mc % 1000));
+ 	seq_printf(s, "apd_voltage: %d mV\n", priv->apd_voltage_mv);
+@@ -437,6 +649,15 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
+ 		   p1_cs2, p1_cs3);
+ 	seq_printf(s, "raw burst:   tgen=0x%08x dummy=0x%08x safe=0x%08x\n",
+ 		   tgen, dummy, safe);
++	seq_printf(s, "latches:     tx_fault=%u rogue=%u strikes=%u\n",
++		   priv->tx_faults, priv->rogues, lddla->rogue_clear_count);
++}
++
++static void en7571_op_set_in_service(struct airoha_lddla *lddla, bool on)
++{
++	struct en7571_priv *priv = container_of(lddla, struct en7571_priv, lddla);
++
++	WRITE_ONCE(priv->in_service, on);
+ }
+ 
+ static const struct airoha_lddla_ops en7571_ops = {
+@@ -456,8 +677,10 @@ static const struct airoha_lddla_ops en7571_ops = {
+ 	.tx_power_refresh = en7571_op_tx_power,
+ 	.rx_power_refresh = en7571_op_rx_power,
+ 	.diag_show = en7571_op_diag,
++	.tx_enable = en7571_op_tx_enable,
+ 	.tx_rearm = en7571_op_tx_rearm,
+ 	.tx_timing_calibrate = en7571_op_tx_timing_calibrate,
++	.set_in_service = en7571_op_set_in_service,
+ };
+ 
+ /* ------------------------------------------------------------------ */
+@@ -538,12 +761,22 @@ static int en7571_probe(struct i2c_client *client)
+ 	return 0;
+ }
+ 
+-static void en7571_remove(struct i2c_client *client)
++static void en7571_shutdown(struct i2c_client *client)
+ {
+ 	struct en7571_priv *priv = i2c_get_clientdata(client);
+ 
+ 	cancel_delayed_work_sync(&priv->tick_work);
+ 	cancel_work_sync(&priv->tx_trace_work);
++	mutex_lock(&priv->lddla.lock);
++	en7571_quiesce(priv);
++	mutex_unlock(&priv->lddla.lock);
++}
++
++static void en7571_remove(struct i2c_client *client)
++{
++	struct en7571_priv *priv = i2c_get_clientdata(client);
++
++	en7571_shutdown(client);
+ 	lddla_debugfs_remove(&priv->lddla);
+ 	mutex_destroy(&priv->lddla.lock);
+ }
+@@ -567,6 +800,7 @@ struct i2c_driver en7571_i2c_driver = {
+ 	},
+ 	.probe = en7571_probe,
+ 	.remove = en7571_remove,
++	.shutdown = en7571_shutdown,
+ 	.id_table = en7571_i2c_id,
+ };
+ 
+diff --git a/drivers/net/optical/airoha/en7571_regs.h b/drivers/net/optical/airoha/en7571_regs.h
+index a58e617..320121d 100644
+--- a/drivers/net/optical/airoha/en7571_regs.h
++++ b/drivers/net/optical/airoha/en7571_regs.h
+@@ -151,13 +151,17 @@
+ #define EN7571_ERC_OPEN_LOOP_MASK	0xfc
+ #define EN7571_ERC_OPEN_LOOP		0x02
+ 
++/* Limits of the software loop where flash has none. */
++#define EN7571_SW_IBIAS_MIN		0x100
++#define EN7571_DAC_MAX_DEF		0xf7f
++
+ /* --- en7571_info() loop-readback selectors --- */
+ #define EN7571_SELECT_PAV_CAL		1	/* PWR_CTRL_D b0-1 & 0xfff */
+ #define EN7571_SELECT_IAV_NOW		2	/* RO_PWR_CTRL_3 b0-1 & 0xfff */
+ #define EN7571_SELECT_IBIAS_NOW		3	/* P0_PWR_CTRL_CS3 b2-3 & 0xfff */
+ #define EN7571_SELECT_IMOD_NOW		4	/* P1_PWR_CTRL_CS3 b2-3 & 0xfff */
+ #define EN7571_SELECT_P1_CAL		6	/* PWR_CTRL_D b2-3 & 0x3ff */
+-#define EN7571_SELECT_PAV_NOW		7	/* RO_PWR_CTRL_0 b0-1 & 0xfff */
++#define EN7571_SELECT_PAV_NOW		7	/* PWRADC average, scaled like PAV_CAL */
+ #define EN7571_SELECT_P1_NOW		8	/* RO_PWR_CTRL_0 b2-3 & 0x3ff */
+ 
+ /* --- SVADC mux selects / masks --- */
+@@ -349,6 +353,8 @@
+  */
+ #define EN7571_TEMP_OFFSET_X10_DEF	4958	/* ADC code at 0 degC, x10 (495.8) */
+ #define EN7571_TEMP_SLOPE_X10_DEF	3275	/* degC/V scale, x10 (327.5) */
++#define EN7571_TEMP_MIN_MC		(-60000)	/* beyond these the ADC is wrong */
++#define EN7571_TEMP_MAX_MC		150000
+ #define EN7571_EFUSE_FIXED_OFFSET_MC	3440	/* fixed eFuse correction (3.44 degC) */
+ #define EN7571_EFUSE_STEP_MC		300	/* eFuse code step (0.3 degC) */
+ #define EN7571_EFUSE_SIGN_THRESHOLD	128	/* two's-complement boundary (8-bit) */
+diff --git a/drivers/net/optical/airoha/en7571_txrx.c b/drivers/net/optical/airoha/en7571_txrx.c
+index 406ee06..d68394d 100644
+--- a/drivers/net/optical/airoha/en7571_txrx.c
++++ b/drivers/net/optical/airoha/en7571_txrx.c
+@@ -44,22 +44,24 @@ void en7571_7571_enable(struct en7571_priv *priv)
+ }
+ 
+ /* Pulse the Tx-fault / safe-protect reset (SAFE_PROTECT byte 1). */
+-void en7571_safe_reset(struct en7571_priv *priv)
++int en7571_safe_reset(struct en7571_priv *priv)
+ {
+-	lddla_update8(&priv->lddla, EN7571_SAFE_PROTECT + 1, EN7571_SAFE_CIRCUIT_MASK,
+-		       EN7571_SAFE_CIRCUIT_RESET);
++	return lddla_update8(&priv->lddla, EN7571_SAFE_PROTECT + 1,
++			     EN7571_SAFE_CIRCUIT_MASK,
++			     EN7571_SAFE_CIRCUIT_RESET);
+ }
+ 
+ /* Run / halt the dual-closed loop (PWR_CTRL_0 byte 1 rg_pwr_ctrl_rst_b). */
+-void en7571_dcl_start(struct en7571_priv *priv)
++int en7571_dcl_start(struct en7571_priv *priv)
+ {
+-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0 + 1, EN7571_DCL_RST_B_MASK,
+-		       EN7571_DCL_RST_B);
++	return lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0 + 1,
++			     EN7571_DCL_RST_B_MASK, EN7571_DCL_RST_B);
+ }
+ 
+-void en7571_dcl_stop(struct en7571_priv *priv)
++int en7571_dcl_stop(struct en7571_priv *priv)
+ {
+-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0 + 1, EN7571_DCL_RST_B_MASK, 0);
++	return lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0 + 1,
++			     EN7571_DCL_RST_B_MASK, 0);
+ }
+ 
+ /* Force Pav/P1 from the cal registers (PWR_CTRL_C byte 3). */
+@@ -134,12 +136,15 @@ void en7571_cdr(struct en7571_priv *priv, bool enable)
+ 
+ /* --- Power-loop register init --- */
+ 
+-void en7571_reg_init(struct en7571_priv *priv)
++int en7571_reg_init(struct en7571_priv *priv)
+ {
+-	u8 b[4];
++	u8 b[4] = {};
++	int ret;
+ 
+ 	/* TIA default: clear the TIA gain / mux bits in TIAMUX byte 1. */
+-	lddla_update8(&priv->lddla, EN7571_TIAMUX + 1, ~0xce & 0xff, 0);
++	ret = lddla_update8(&priv->lddla, EN7571_TIAMUX + 1, ~0xce & 0xff, 0);
++	if (ret)
++		return ret;
+ 
+ 	/*
+ 	 * The v1 EN7571 driver does not source these limiter registers from
+@@ -148,79 +153,123 @@ void en7571_reg_init(struct en7571_priv *priv)
+ 	 * lanes.  Loading the complete flash words here can clear both limits
+ 	 * and clamp the live Ibias/Imod readbacks to zero.
+ 	 */
+-	lddla_rd(&priv->lddla, EN7571_PWR_LIMITER_0, b, 4);
++	ret = lddla_rd(&priv->lddla, EN7571_PWR_LIMITER_0, b, 4);
++	if (ret)
++		return ret;
+ 	b[3] = (b[3] & 0xf0) | ((EN7571_DA_IBIAS_MIN >> 8) & 0x0f);
+ 	b[2] = EN7571_DA_IBIAS_MIN & 0xff;
+-	lddla_wr(&priv->lddla, EN7571_PWR_LIMITER_0, b, 4);
++	ret = lddla_wr(&priv->lddla, EN7571_PWR_LIMITER_0, b, 4);
++	if (ret)
++		return ret;
+ 
+-	lddla_rd(&priv->lddla, EN7571_PWR_LIMITER_2, b, 4);
++	ret = lddla_rd(&priv->lddla, EN7571_PWR_LIMITER_2, b, 4);
++	if (ret)
++		return ret;
+ 	b[3] = (b[3] & 0xf0) | ((EN7571_DA_IMOD_MIN >> 8) & 0x0f);
+ 	b[2] = EN7571_DA_IMOD_MIN & 0xff;
+-	lddla_wr(&priv->lddla, EN7571_PWR_LIMITER_2, b, 4);
++	ret = lddla_wr(&priv->lddla, EN7571_PWR_LIMITER_2, b, 4);
++	if (ret)
++		return ret;
+ 
+ 	/* Imax = 0x0fff0000 in both PWR_CTRL_6 and PWR_CTRL_7. */
+ 	b[0] = 0; b[1] = 0; b[2] = EN7571_IMAX & 0xff; b[3] = (EN7571_IMAX >> 8) & 0x0f;
+-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_6, b, 4);
+-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_7, b, 4);
++	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_6, b, 4);
++	if (ret)
++		return ret;
++	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_7, b, 4);
++	if (ret)
++		return ret;
+ 
+ 	/* Initial Iav (bytes 0-1) / Imod (bytes 2-3), preserving top nibbles. */
+-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_9, b, 4);
++	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_9, b, 4);
++	if (ret)
++		return ret;
+ 	b[3] = (b[3] & 0xf0) | ((EN7571_CMD_IMOD_SETTING >> 8) & 0x0f);
+ 	b[2] = EN7571_CMD_IMOD_SETTING & 0xff;
+ 	b[1] = (b[1] & 0xf0) | ((EN7571_CMD_IAV_SETTING >> 8) & 0x0f);
+ 	b[0] = EN7571_CMD_IAV_SETTING & 0xff;
+-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_9, b, 4);
++	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_9, b, 4);
++	if (ret)
++		return ret;
+ 
+ 	/* step-mu select + Pav/MPDH step sizes 0-2 (preserve masked bits). */
+-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_3, b, 4);
++	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_3, b, 4);
++	if (ret)
++		return ret;
+ 	b[0] = (b[0] & EN7571_STEPMU_SEL_MASK) | EN7571_STEPMU_SEL;
+ 	b[3] = (b[3] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE2;
+ 	b[2] = (b[2] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE1;
+ 	b[1] = (b[1] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE0;
+-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_3, b, 4);
++	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_3, b, 4);
++	if (ret)
++		return ret;
+ 
+ 	/* step sizes 3-5 (byte 3 untouched). */
+-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_4, b, 4);
++	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_4, b, 4);
++	if (ret)
++		return ret;
+ 	b[2] = (b[2] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE5;
+ 	b[1] = (b[1] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE4;
+ 	b[0] = (b[0] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE3;
+-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_4, b, 4);
++	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_4, b, 4);
++	if (ret)
++		return ret;
+ 
+ 	/* Iav/Imod variation + MPDH updatePd (byte 2 untouched). */
+-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_8, b, 4);
++	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_8, b, 4);
++	if (ret)
++		return ret;
+ 	b[3] = (b[3] & EN7571_MPDH_UPDATEPD_MASK) | EN7571_MPDH_UPDATEPD;
+ 	b[1] = EN7571_DELTA_IMOD_MAX;
+ 	b[0] = EN7571_DELTA_IAV_MAX;
+-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, b, 4);
++	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, b, 4);
++	if (ret)
++		return ret;
+ 
+ 	/* Force-mode loop (auto-lock is not used). */
+ 	en7571_force_mode(priv);
+ 
+ 	/* Phase-1 timer (bytes 0-1, preserve top 6 bits of byte 1). */
+-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_5, b, 4);
++	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_5, b, 4);
++	if (ret)
++		return ret;
+ 	b[1] = (b[1] & 0xfc) | ((EN7571_TIMER_PHZ1_NUM >> 8) & 0x03);
+ 	b[0] = EN7571_TIMER_PHZ1_NUM & 0xff;
+-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_5, b, 4);
++	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_5, b, 4);
++	if (ret)
++		return ret;
+ 
+ 	/* MPDH P1 step size (byte 3) and MPDx average shift (byte 0). */
+-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_1 + 3, EN7571_P1_STEPSIZE_MASK,
+-		       EN7571_P1_STEPSIZE);
+-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_1, EN7571_MPDX_SHTBIT_MASK,
+-		       EN7571_MPDX_SHTBIT);
++	ret = lddla_update8(&priv->lddla, EN7571_PWR_CTRL_1 + 3, EN7571_P1_STEPSIZE_MASK,
++			    EN7571_P1_STEPSIZE);
++	if (ret)
++		return ret;
++	ret = lddla_update8(&priv->lddla, EN7571_PWR_CTRL_1, EN7571_MPDX_SHTBIT_MASK,
++			    EN7571_MPDX_SHTBIT);
++	if (ret)
++		return ret;
+ 
+ 	/* PWRADC averaging (byte 3). */
+-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_E + 3, EN7571_PAVG_SHTBIT_MASK,
+-		       EN7571_PAVG_SHTBIT_64);
++	ret = lddla_update8(&priv->lddla, EN7571_PWR_CTRL_E + 3, EN7571_PAVG_SHTBIT_MASK,
++			    EN7571_PAVG_SHTBIT_64);
++	if (ret)
++		return ret;
+ 
+ 	/* Adjustment intervals: P1 (byte 3) and Pav (byte 2) = 0. */
+-	lddla_wr8(&priv->lddla, EN7571_PWR_CTRL_B + 3, 0);
+-	lddla_wr8(&priv->lddla, EN7571_PWR_CTRL_B + 2, 0);
++	ret = lddla_wr8(&priv->lddla, EN7571_PWR_CTRL_B + 3, 0);
++	if (ret)
++		return ret;
++	ret = lddla_wr8(&priv->lddla, EN7571_PWR_CTRL_B + 2, 0);
++	if (ret)
++		return ret;
+ 
+ 	/* Disable temperature-compensation scale (PWR_CTRL_A byte 2). */
+-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_A + 2, EN7571_IMOD_IAVSCALE_MASK, 0);
++	ret = lddla_update8(&priv->lddla, EN7571_PWR_CTRL_A + 2, EN7571_IMOD_IAVSCALE_MASK, 0);
++	if (ret)
++		return ret;
+ 
+ 	/* Clear the HW KT Imod-adjust select (PWR_CTRL_2 byte 0). */
+-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_2, EN7571_IMOD_ADJ_SEL_MASK, 0);
++	return lddla_update8(&priv->lddla, EN7571_PWR_CTRL_2, EN7571_IMOD_ADJ_SEL_MASK, 0);
+ }
+ 
+ /* --- Load calibrated set-points from flash --- */
+@@ -327,6 +376,8 @@ u32 en7571_info(struct en7571_priv *priv, u8 select)
+ 		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
+ 		priv->imod_now = (b[2] | (b[3] << 8)) & 0xfff;
+ 		return priv->imod_now;
++	case EN7571_SELECT_PAV_NOW:
++		return en7571_pwradc_get(priv) >> 4;
+ 	case EN7571_SELECT_P1_NOW:
+ 		lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_0, b, 4);
+ 		return (b[2] | (b[3] << 8)) & 0x3ff;
+@@ -630,10 +681,10 @@ void en7571_apd_control(struct en7571_priv *priv)
+ }
+ 
+ /* Clear the rogue-ONU latch (ROGUE_ONU_DET_CTRL+1 byte 0). */
+-void en7571_rogue_clear(struct en7571_priv *priv)
++int en7571_rogue_clear(struct en7571_priv *priv)
+ {
+-	lddla_update8(&priv->lddla, EN7571_ROGUE_ONU_DET_CTRL + 1, EN7571_ROGUE_ONU_MASK,
+-		       EN7571_ROGUE_ONU_CLEAR);
++	return lddla_update8(&priv->lddla, EN7571_ROGUE_ONU_DET_CTRL + 1,
++			     EN7571_ROGUE_ONU_MASK, EN7571_ROGUE_ONU_CLEAR);
+ }
+ 
+ /* Compare cached Tx-power / bias DDMI words against the alarm thresholds. */
+@@ -641,11 +692,38 @@ void en7571_tx_alarms(struct en7571_priv *priv)
+ {
+ 	u16 p = priv->lddla.ddmi_tx_power;
+ 	u16 b = priv->lddla.ddmi_current;
++	bool pwr_valid = p > 0;
++	bool high_pwr = pwr_valid && p > EN7571_TX_PWR_HIGH_THLD;
++	bool high_bias = b > EN7571_TX_BIAS_HIGH_THLD;
+ 
+-	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_POWER, p < EN7571_TX_PWR_LOW_THLD);
+-	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_POWER, p > EN7571_TX_PWR_HIGH_THLD);
++	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_POWER,
++			 pwr_valid && p < EN7571_TX_PWR_LOW_THLD);
++	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_POWER, high_pwr);
+ 	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_BIAS, b < EN7571_TX_BIAS_LOW_THLD);
+-	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_BIAS, b > EN7571_TX_BIAS_HIGH_THLD);
++	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_BIAS, high_bias);
++
++	/*
++	 * Directly latch and halt TX after 2 consecutive high-power/bias trips.
++	 * GPON-05 (R10): accrue the streak on the ALARM CONDITION itself, not
++	 * gated on tx_enabled. Otherwise, when the xPON telemetry layer (950-16)
++	 * pre-emptively drops TX on the first trip, tx_enabled clears, the streak
++	 * resets, the latch threshold is never reached, and TX could auto-recover
++	 * while the over-power / over-bias cause is still present.
++	 */
++	if (high_pwr || high_bias) {
++		if (++priv->lddla.tx_alarm_streak >= 2) {
++			priv->lddla.tx_fault_latched = true;
++			priv->lddla.tx_enabled = false;
++			en7571_sw_loop_stop(priv);
++			en7571_dcl_stop(priv);
++			en7571_link_reg(priv, false);
++			dev_crit(priv->lddla.dev,
++				 "EN7571 TX latched OFF on optical alarm (tx_pwr=%u bias=%u)\n",
++				 p, b);
++		}
++	} else {
++		priv->lddla.tx_alarm_streak = 0;
++	}
+ }
+ 
+ /* ------------------------------------------------------------------ */
+diff --git a/drivers/net/optical/core.c b/drivers/net/optical/core.c
+index 989b911..450f1f7 100644
+--- a/drivers/net/optical/core.c
++++ b/drivers/net/optical/core.c
+@@ -180,6 +180,8 @@ OPTICAL_FRONTEND_STATE_ATTR(rx_los, OPTICAL_FRONTEND_STATE_F_RX_LOS, rx_los);
+ OPTICAL_FRONTEND_STATE_ATTR(tx_fault, OPTICAL_FRONTEND_STATE_F_TX_FAULT, tx_fault);
+ OPTICAL_FRONTEND_STATE_ATTR(tx_enabled, OPTICAL_FRONTEND_STATE_F_TX_ENABLED,
+ 			    tx_enabled);
++OPTICAL_FRONTEND_STATE_ATTR(calibrated, OPTICAL_FRONTEND_STATE_F_CALIBRATED,
++			    calibrated);
+ 
+ static ssize_t alarms_show(struct device *dev, struct device_attribute *attr,
+ 			   char *buf)
+@@ -211,6 +213,7 @@ static struct attribute *optical_frontend_attrs[] = {
+ 	&dev_attr_rx_los.attr,
+ 	&dev_attr_tx_fault.attr,
+ 	&dev_attr_tx_enabled.attr,
++	&dev_attr_calibrated.attr,
+ 	&dev_attr_alarms.attr,
+ 	NULL,
+ };
+@@ -549,6 +552,13 @@ int optical_frontend_tx_rearm(struct optical_frontend *frontend)
+ }
+ EXPORT_SYMBOL_GPL(optical_frontend_tx_rearm);
+ 
++void optical_frontend_set_in_service(struct optical_frontend *frontend, bool on)
++{
++	if (frontend && frontend->ops->set_in_service)
++		frontend->ops->set_in_service(frontend, on);
++}
++EXPORT_SYMBOL_GPL(optical_frontend_set_in_service);
++
+ int optical_frontend_tx_timing_calibrate(struct optical_frontend *frontend)
+ {
+ 	int ret;
+diff --git a/include/linux/optical_frontend.h b/include/linux/optical_frontend.h
+index 83c8943..bc77e0b 100644
+--- a/include/linux/optical_frontend.h
++++ b/include/linux/optical_frontend.h
+@@ -38,6 +38,7 @@ struct optical_frontend;
+ #define OPTICAL_FRONTEND_STATE_F_RX_LOS	BIT(2)
+ #define OPTICAL_FRONTEND_STATE_F_TX_FAULT	BIT(3)
+ #define OPTICAL_FRONTEND_STATE_F_TX_ENABLED	BIT(4)
++#define OPTICAL_FRONTEND_STATE_F_CALIBRATED	BIT(5)
+ 
+ #define OPTICAL_FRONTEND_ALARM_TX_LOW_POWER	BIT(0)
+ #define OPTICAL_FRONTEND_ALARM_TX_HIGH_POWER	BIT(1)
+@@ -49,6 +50,8 @@ struct optical_frontend;
+ #define OPTICAL_FRONTEND_ALARM_HIGH_VOLTAGE	BIT(7)
+ #define OPTICAL_FRONTEND_ALARM_LOW_TEMP	BIT(8)
+ #define OPTICAL_FRONTEND_ALARM_HIGH_TEMP	BIT(9)
++#define OPTICAL_FRONTEND_ALARM_TX_FAULT	BIT(10)
++#define OPTICAL_FRONTEND_ALARM_TX_ROGUE	BIT(11)
+ 
+ enum optical_frontend_protocol {
+ 	OPTICAL_FRONTEND_PROTO_UNSPEC,
+@@ -115,6 +118,7 @@ struct optical_frontend_state {
+ 	bool rx_los;
+ 	bool tx_fault;
+ 	bool tx_enabled;
++	bool calibrated;
+ };
+ 
+ #define OPTICAL_FRONTEND_THRESHOLD_F_TEMPERATURE	BIT(0)
+@@ -189,9 +193,12 @@ struct optical_frontend_desc {
+  * @tx_timing_calibrate: calibrate provider-local burst timing; optional
+  * @get_state: retrieve normalized frontend state; optional
+  * @get_telemetry: retrieve normalized live measurements; optional
++ * @set_in_service: the link carries traffic, or no longer does; optional
+  *
+  * The core serializes calls into this table. Providers may additionally use
+  * their own lock for asynchronous workers which access the same hardware.
++ * @set_in_service is the exception: it is called from the protocol state
++ * machine without that lock, may only take note and must not sleep.
+  */
+ struct optical_frontend_ops {
+ 	int (*set_mode)(struct optical_frontend *frontend,
+@@ -203,6 +210,7 @@ struct optical_frontend_ops {
+ 			 struct optical_frontend_state *state);
+ 	int (*get_telemetry)(struct optical_frontend *frontend,
+ 			     struct optical_frontend_telemetry *telemetry);
++	void (*set_in_service)(struct optical_frontend *frontend, bool on);
+ };
+ 
+ #if IS_REACHABLE(CONFIG_OPTICAL_FRONTEND)
+@@ -237,6 +245,7 @@ int optical_frontend_get_state(struct optical_frontend *frontend,
+ int optical_frontend_get_telemetry(struct optical_frontend *frontend,
+ 				   struct optical_frontend_telemetry *telemetry);
+ void optical_frontend_invalidate_telemetry(struct optical_frontend *frontend);
++void optical_frontend_set_in_service(struct optical_frontend *frontend, bool on);
+ #else
+ static inline struct optical_frontend *
+ devm_optical_frontend_register(struct device *dev,
+@@ -339,6 +348,11 @@ optical_frontend_invalidate_telemetry(struct optical_frontend *frontend)
+ {
+ }
+ 
++static inline void
++optical_frontend_set_in_service(struct optical_frontend *frontend, bool on)
++{
++}
++
+ #endif
+ 
+ #if IS_REACHABLE(CONFIG_OPTICAL_FRONTEND_HWMON)
