@@ -1,0 +1,44 @@
+From: EN7523 port <noreply@localhost>
+Subject: [PATCH] pinctrl: airoha: make GPIO IRQ optional
+
+The EN7523 SoC does not have a dedicated GPIO interrupt line.
+Make the IRQ setup optional so the pinctrl driver can still register
+its GPIO controller without IRQ support on platforms that lack
+a GPIO interrupt.
+
+--- a/drivers/pinctrl/airoha/pinctrl-airoha.c
++++ b/drivers/pinctrl/airoha/pinctrl-airoha.c
+@@ -360,19 +360,21 @@
+ 	gc->base = -1;
+ 	gc->ngpio = AIROHA_NUM_PINS;
+ 
+-	girq->default_type = IRQ_TYPE_NONE;
+-	girq->handler = handle_bad_irq;
+-	gpio_irq_chip_set_chip(girq, &airoha_gpio_irq_chip);
++	/* Optional GPIO interrupt support */
++	irq = platform_get_irq_optional(pdev, 0);
++	if (irq > 0) {
++		girq->default_type = IRQ_TYPE_NONE;
++		girq->handler = handle_bad_irq;
++		gpio_irq_chip_set_chip(girq, &airoha_gpio_irq_chip);
+ 
+-	irq = platform_get_irq(pdev, 0);
+-	if (irq < 0)
+-		return irq;
+-
+-	err = devm_request_irq(dev, irq, airoha_irq_handler, IRQF_SHARED,
+-				dev_name(dev), pinctrl);
+-	if (err) {
+-		dev_err(dev, "error requesting irq %d: %d\n", irq, err);
+-		return err;
++		err = devm_request_irq(dev, irq, airoha_irq_handler, IRQF_SHARED,
++					dev_name(dev), pinctrl);
++		if (err) {
++			dev_err(dev, "error requesting irq %d: %d\n", irq, err);
++			return err;
++		}
++	} else {
++		dev_warn(dev, "no GPIO IRQ available, running without IRQ support\n");
+ 	}
+ 
+ 	return devm_gpiochip_add_data(dev, gc, pinctrl);

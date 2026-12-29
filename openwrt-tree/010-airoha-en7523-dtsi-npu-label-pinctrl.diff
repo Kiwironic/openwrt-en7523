@@ -1,0 +1,31 @@
+diff --git a/target/linux/airoha/dts/en7523.dtsi b/target/linux/airoha/dts/en7523.dtsi
+index 98c902f6f..cc5df5f7a 100644
+--- a/target/linux/airoha/dts/en7523.dtsi
++++ b/target/linux/airoha/dts/en7523.dtsi
+@@ -16,7 +16,7 @@
+ 		#size-cells = <1>;
+ 		ranges;
+ 
+-		npu_binary@84000000 {
++		npu_binary: npu_binary@84000000 {
+ 			no-map;
+ 			reg = <0x84000000 0xA00000>;
+ 		};
+@@ -86,11 +86,16 @@
+ 	};
+ 
+ 	scu: system-controller@1fa20000 {
+-		compatible = "airoha,en7523-scu";
++		compatible = "airoha,en7523-scu", "syscon", "simple-mfd";
+ 		reg = <0x1fa20000 0x400>,
+ 		      <0x1fb00000 0x1000>;
+ 		#clock-cells = <1>;
+ 		#reset-cells = <1>;
++
++		pinctrl: pinctrl {
++			compatible = "airoha,en7523-pinctrl";
++			airoha,chip-scu = <&scu>;
++		};
+ 	};
+ 
+ 	gic: interrupt-controller@9000000 {

@@ -76,14 +76,20 @@ compat.ko → cfg80211.ko → mac80211.ko → mt76.ko → mt76-connac-lib.ko
 ### 3. EEPROM / WiFi Calibration
 
 The MT7916 EEPROM (4096 bytes) contains per-unit TX power and antenna
-calibration. The efuse read path fails on this board, so the EEPROM is
-loaded from the `reservearea` NAND partition at offset `0x4c000` via an
-nvmem cell in the DTS. This location is confirmed accross multiple
-EN7523+MT7916 boards.
+calibration. The efuse read path fails on this board. On this board the
+vendor firmware keeps the EEPROM as a file, `RT30xxEEPROM.bin` (first 4096
+bytes), in the `ptdata` UBI volume. Extract it from your own device and ship
+it in the image as `/lib/firmware/mediatek/mt7916_eeprom.bin` (see
+`docs/Firmware-Extraction.md` and `docs/BUILD.md` step 3f). This file is
+required: without it mt76 uses its generic default EEPROM instead of your
+unit's calibration.
 
-The DTS wiring: `reservearea` partition has an `eeprom@4c000` cell, the
-MT7916 PCIe node references it via `nvmem-cells = <&mt7916_eeprom_factory>`.
-No static fallback file is needed.
+The DTS also has an `eeprom@4c000` nvmem cell in the `reservearea` partition,
+referenced by the MT7916 PCIe node via
+`nvmem-cells = <&mt7916_eeprom_factory>`. Other EN7523+MT7916 boards keep the
+EEPROM there, but in the stock flash dump of this board that region is empty
+(all `0xFF`), so the driver logs `eeprom load fail, use default bin` and falls
+back to the firmware file above.
 
 ### 4. NPU Firmware
 
