@@ -29,8 +29,9 @@ service table, OMCI in both directions, schedule of the queues. All of it needs 
 `airoha,xpon-managed`. Without that node the setup of the frame engine and of the QDMA is the old one.
 
 It does not touch the flow table, the PPE, the NPU, the buffer sizes, LRO or the offload features of the
-other ports: `airoha_ppe.o` and `airoha_npu.o` are the same with and without `patches/gpon`. NAT offload
-between the PON and the LAN is refused by the driver, those frames go through the CPU.
+other ports. The compiled code of `airoha_ppe.o` and `airoha_npu.o` is the same, instruction by instruction,
+with and without `patches/gpon`. NAT offload between the PON and the LAN is refused, because a flow entry
+would need a GEM port; those frames go through the CPU.
 
 An earlier version of this patch changed the flow table entries from 80 to 64 bytes for every SoC. That is gone.
 
